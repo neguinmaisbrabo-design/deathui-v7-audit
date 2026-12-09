@@ -1,0 +1,19 @@
+name: Runner smoke test
+on:
+  workflow_dispatch:
+  push:
+    branches: [deathui-9-a55-followup]
+    paths: [.github/workflows/runner-smoke-test.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify runner
+        run: |
+          echo 'GitHub Actions runner is working'
+          uname -m
+          free -h
+          df -h .
