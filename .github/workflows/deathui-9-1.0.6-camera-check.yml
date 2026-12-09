@@ -1,0 +1,77 @@
+name: DeathUI 9 1.0.6 camera component check
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.6-camera-check.yml]
+permissions:
+  contents: read
+jobs:
+  camera:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reproduce 1.0.5 and validate the SDR candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          python3 - <<'PY'
+          import hashlib, pathlib, runpy, xml.etree.ElementTree as ET
+          p = pathlib.Path
+          stock = p('inputs/byi4-camera-feature.xml').read_bytes()
+          assert hashlib.sha256(stock).hexdigest() == '2d08a0534bb9b7ee87d6e431e560eeba67bf0689bd20b9784b55cc1f99ca044a'
+          old = runpy.run_path('tools/patch-byi4-camera.py')['patch_image_config'](stock, p('inputs/a55-camera-uhd60.xml').read_bytes())
+          fix = runpy.run_path('tools/patch-byi4-video-hdr.py')
+          assert hashlib.sha256(old).hexdigest() == fix['SOURCE']
+          new = fix['patch'](old)
+          assert fix['patch'](new) == new
+          try:
+              fix['patch'](old + b'\n')
+          except ValueError:
+              pass
+          else:
+              raise AssertionError('unknown source accepted')
+          a, b = ET.fromstring(old), ET.fromstring(new)
+          changes = []
+          for x, y in zip(a.iter(), b.iter(), strict=True):
+              assert x.tag == y.tag and x.text == y.text and x.tail == y.tail
+              for key in x.attrib.keys() | y.attrib.keys():
+                  if x.get(key) != y.get(key):
+                      assert x.get(key) == 'true' and y.get(key) == 'false'
+                      changes.append((x.get('name'), key))
+          assert len(changes) == 18
+          for name, key in changes:
+              print(name, key)
+          p('out/camera-feature-sdr.xml').write_bytes(new)
+          p('out/camera-feature-stock-control.xml').write_bytes(stock)
+          p('out/TEST-README.txt').write_text('Experimental component test only. SDR candidate is for exact 1.0.5 camera XML; stock control removes all 1.0.5 experimental camera extras and UHD60 for comparison. Neither proves MFHDR or OpenCL fixed. No changes to vendor, boot chain or SELinux.\n')
+          PY
+          (cd out && sha256sum *.xml > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Inventory public upstream releases without downloading images
+        shell: bash
+        run: |
+          set -euo pipefail
+          if curl -fLsS --max-time 30 --retry 1 'https://api.github.com/repos/DeathThoughts/deathui-v7-audit/releases?per_page=100' -o "$RUNNER_TEMP/releases.json"; then
+            python3 - <<'PY' > out/upstream-assets.tsv
+          import json, os
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'releases.json')) as f:
+              releases = json.load(f)
+          print('tag\tasset\tbytes\tdigest')
+          for release in releases:
+              for asset in release['assets']:
+                  print(release['tag_name'], asset['name'], asset['size'], asset.get('digest') or '', sep='\t')
+          PY
+            cat out/upstream-assets.tsv
+          else
+            echo 'Public release inventory unavailable; no image download attempted.' > out/upstream-assets.tsv
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-1.0.6-camera-components
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
