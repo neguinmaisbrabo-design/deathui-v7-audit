@@ -76,8 +76,9 @@ cmd_remove() {
 }
 
 soft_ap_5g_channels() {
-    # dumpsys prints e.g. SupportedChannelListIn5g[149, 153]; report the latest non-empty list.
-    dumpsys wifi 2>/dev/null | grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]' | grep -v '\[\]' | tail -n 1 | sed 's/.*\[//; s/\]$//'
+    # A historical nonempty list does not prove current AP capability.
+    # Prefer the last timestamped capability update; an empty list is meaningful.
+    dumpsys wifi 2>/dev/null | grep 'CMD_UPDATE_AP_CAPABILITY' | grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]' | tail -n 1 | sed 's/.*\[//; s/\]$//'
 }
 
 cmd_fallback() {
@@ -141,15 +142,18 @@ cmd_status() {
     {
         getprop init.svc.wificond
         cmd wifi status; cmd wifi get-country-code
-        cmd wifi get-nl80211-channels-mhz 5; cmd wifi get-allowed-channel -b 6
-        dumpsys wifi | grep -E 'Resource Name: |SupportedFeatures=|SupportedChannelListIn|mCountryCodeFromDriver|onCapabilityChanged' | sort | uniq -c | sort -rn | head -n 120
+        echo '== nl80211 non-DFS 5 GHz query'; cmd wifi get-nl80211-channels-mhz 5
+        echo '== allowed 5 GHz channel query'; cmd wifi get-allowed-channel -b 6
+        echo '== active Wi-Fi APEX'; pm path com.android.wifi.resources; ls -ld /apex/com.android.wifi
+        echo '== Wi-Fi module hashes'; sha256sum /apex/com.android.wifi/javalib/service-wifi.jar /system/system_ext/overlay/DeathUIWifi*/*.apk 2>&1
+        dumpsys wifi | grep -E 'Resource Name: |SupportedFeatures=|SupportedChannelListIn|mCountryCodeFromDriver|onCapabilityChanged|CMD_UPDATE_AP_CAPABILITY|SoftApManager|WifiApConfigStore' | tail -n 250
     } > "$out/wifi.txt" 2>&1
     logcat -d -b main -b system -v threadtime 2>&1 | grep -Ei 'OverlayManager|OverlayConfig|OverlayScanner|idmap2|Idmap|PackageManager.*(overlay|DeathUIWifi|deathui)|deathui\.a55|failed to find target package' | tail -n 400 > "$out/overlay-errors.txt"
 
     echo "Results: $out"
     if image_has_overlays; then
         echo "Wi-Fi overlays are built into this system image (band static; wificond fallback off unless enabled)."
-        echo "5 GHz SoftAP channels: $(soft_ap_5g_channels)"
+        echo "5 GHz channels in last recorded capability update (not a live AP test): $(soft_ap_5g_channels)"
     elif ls /product/overlay/DeathUIWifi*/*.apk >/dev/null 2>&1; then
         echo "Test overlay files are visible under /product/overlay."
     elif [ -d "$MOD/system" ]; then
