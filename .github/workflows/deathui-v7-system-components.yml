@@ -28,8 +28,23 @@ jobs:
           test ! -e V7.zip
           for i in 001 002 003 004; do
             part=DeathUI-V7.zip.$i
-            curl -fL --retry 3 --retry-all-errors --max-time 900 -sS -o "$part" "$base/$part"
-            grep -F "  $part" v7-parts.sha256 | sha256sum -c -
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 900 -sS -o "$part" "$base/$part"; then
+                if grep -F "  $part" v7-parts.sha256 | sha256sum -c -; then
+                  verified=true
+                  break
+                fi
+                echo "Actual digest and size (attempt $attempt):"
+                sha256sum "$part"
+                stat -c '%s bytes' "$part"
+              fi
+            done
+            if [ "$verified" != true ]; then
+              echo "::error::Unable to verify $part; check the upstream asset against the pinned digest before changing it."
+              exit 1
+            fi
             cat "$part" >> V7.zip
             rm "$part"
           done
