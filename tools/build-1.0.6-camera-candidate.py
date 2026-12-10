@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline camera-only experimental build. No OTA generation, flashing or vendor changes."""
+"""Offline camera candidate with opt-in legacy EGL experiment. No OTA, flashing or vendor changes."""
 import argparse, copy, hashlib, io, os, pathlib, re, runpy, stat, subprocess, tarfile, uuid, zipfile
 P=pathlib.Path
 BASE='be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262'
@@ -9,6 +9,9 @@ FLOAT='/system/etc/floating_feature.xml'
 PROP='/system/build.prop'
 LIB='/system/lib64/libhigh_dynamic_range.arcsoft.so'
 APK='/system/priv-app/SamsungCamera/SamsungCamera.apk'
+GUI='/system/lib64/libgui.so'
+GUI_SHA='f3b80567bb482dc5f2b9ba587b381a08e586f7f05904dd014e336de30bb62bf4'
+GUI_PATCH_SHA='dbc7258047cde367058a61ddbec5ab518d863a1399391961ebbe5e480094cd06'
 def sha(data): return hashlib.sha256(data).hexdigest()
 def fsha(p):
     with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
@@ -18,6 +21,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     for x in ('source','candidate','output'): ap.add_argument(x,type=P)
     ap.add_argument('--repo',type=P,required=True); ap.add_argument('--erofs',type=P,required=True)
+    ap.add_argument('--legacy-egl-experimental',action='store_true',help='Explicit opt-in: unverified H2B DEFAULT fallback; requires Android linker/boot and export tests')
     a=ap.parse_args()
     need(fsha(a.source)==BASE,'Wrong 1.0.4 source image')
     need(not a.output.exists(),'Output already exists')
@@ -43,6 +47,17 @@ def main():
     prop_new,count=re.subn(rb'(?m)^ro\.hdeath\.rom\.version=1\.0\.4$',b'ro.hdeath.rom.version=1.0.6',prop)
     need(count==1,'Unexpected version property')
     changes={CAM:expected_cam,FLOAT:expected_float,PROP:prop_new}
+    gui_original=read(GUI)
+    need(sha(gui_original)==GUI_SHA,'Unexpected libgui in base')
+    gui_meta=None
+    if a.legacy_egl_experimental:
+        fix=runpy.run_path(str(a.repo/'tools/patch-byi4-legacy-present-mode.py'))
+        patched=fix['patch'](gui_original)
+        need(sha(patched)==GUI_PATCH_SHA and len(patched)==len(gui_original),'Unexpected EGL candidate')
+        changes[GUI]=patched
+        gui_nid=int(re.search(rb'NID:\s*(\d+)',src.read('--path='+GUI))[1])
+        gui_meta,gui_mode,gui_size=src.attributes(gui_nid,GUI)
+        need(stat.S_ISREG(gui_mode) and gui_size==len(gui_original),'Unexpected libgui metadata')
     src.file_overrides.update(changes)
     # The new library must not overwrite a file or symlink already in the base.
     d=src.read('--path=/system/lib64')
@@ -68,6 +83,8 @@ def main():
           '/system/system_ext/overlay/HDeathSoftap5g.apk',
           '/system/system_ext/overlay/DeathUIWifiBandA55/DeathUIWifiBandA55.apk',
           '/system/system_ext/overlay/DeathUIWifiWificondFallbackA55/DeathUIWifiWificondFallbackA55.apk']
+    keep += ['/system/lib64/libvulkan.so','/system/lib64/libnativewindow.so','/system/lib64/libEGL.so','/system/lib64/libcodec2_client.so','/system/lib64/libsfplugin_ccodec.so']
+    if not a.legacy_egl_experimental: keep.append(GUI)
     before={p:sha(read(p)) for p in keep}
     with a.source.open('rb') as f:
         f.seek(1048); timestamp=int.from_bytes(f.read(8),'little')
@@ -90,9 +107,13 @@ def main():
         lib_nid=int(re.search(rb'NID:\s*(\d+)',dst.read('--path='+LIB))[1])
         actual,mode,size=dst.attributes(lib_nid,info.name)
         need((actual.uid,actual.gid,actual.mode,actual.pax_headers)==(info.uid,info.gid,info.mode,info.pax_headers),'New library metadata mismatch')
+        if gui_meta is not None:
+            new_nid=int(re.search(rb'NID:\s*(\d+)',dst.read('--path='+GUI))[1])
+            new_meta,new_mode,new_size=dst.attributes(new_nid,GUI)
+            need((new_meta.uid,new_meta.gid,new_meta.mode,new_meta.pax_headers,new_size)==(gui_meta.uid,gui_meta.gid,gui_meta.mode,gui_meta.pax_headers,len(gui_original)),'libgui metadata changed')
         with temp.open('rb') as f:
             f.seek(1072); need(str(uuid.UUID(bytes=f.read(16)))==fsuuid,'UUID changed')
         temp.rename(a.output)
-        print('EXPERIMENTAL camera-only system',a.output,a.output.stat().st_size,fsha(a.output))
+        print('EXPERIMENTAL camera + legacy EGL system' if a.legacy_egl_experimental else 'EXPERIMENTAL camera-only system',a.output,a.output.stat().st_size,fsha(a.output))
     finally: temp.unlink(missing_ok=True)
 if __name__=='__main__': main()
