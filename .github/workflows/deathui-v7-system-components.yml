@@ -22,9 +22,20 @@ jobs:
           cat > v7-parts.sha256 <<'EOF'
           f42db057894329c9ac47778608272d0746f9c4010eb6f7a6737ceacecb0a4e29  DeathUI-V7.zip.001
           ce23e96044d5f381c4b5d96dcd69dae28f936959368656535298334a6b197cf1  DeathUI-V7.zip.002
-          2b5985ecf6819cff8cc9b80e8270e1a2d1d8f34b070254368024d056b60ba07c  DeathUI-V7.zip.003
+          2b5985ecf6819cff8cc9b80e8270e1a2d1d8f34b070254368024d056b60ba07f  DeathUI-V7.zip.003
           45c46fa308a34ec7e8726422bc67f9da290a240ded3be5dd3a1cfcc2dc1703fd  DeathUI-V7.zip.004
           EOF
+          curl -fLsS --retry 3 --max-time 60 \
+            https://api.github.com/repos/DeathThoughts/deathui-v7-audit/releases/tags/deathui-v7 \
+            -o v7-release.json
+          while read -r digest part; do
+            if ! jq -e --arg part "$part" --arg digest "sha256:$digest" \
+              '[.assets[] | select(.name == $part) | .digest] == [$digest]' v7-release.json >/dev/null; then
+              echo "::error::Release metadata did not match the pinned digest for $part"
+              exit 1
+            fi
+            echo "Release digest verified: $part"
+          done < v7-parts.sha256
           test ! -e V7.zip
           for i in 001 002 003 004; do
             part=DeathUI-V7.zip.$i
