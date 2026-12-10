@@ -249,7 +249,12 @@ class CameraFixture(unittest.TestCase):
                             warnings.simplefilter('ignore', UserWarning)
                             archive.writestr(stage['FLOAT'], isolated)
                 output = tmp / f'{name}.img'
-                result = run(sys.executable, tools / 'build-1.0.6-camera-candidate.py', source, archive_path,
+                incremental = '--consume-base' in options
+                build_source = source
+                if incremental:
+                    build_source = tmp / f'{name}-disposable.img'
+                    shutil.copyfile(source, build_source)
+                result = run(sys.executable, tools / 'build-1.0.6-camera-candidate.py', build_source, archive_path,
                              output, '--repo', repo, '--erofs', EROFS, *options)
                 if error:
                     self.assertNotEqual(result.returncode, 0)
@@ -260,12 +265,18 @@ class CameraFixture(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 manifest = json.loads(output.with_suffix('.img.manifest.json').read_text())
                 self.assertEqual(sha(output.read_bytes()), manifest['image_sha256'])
+                self.assertEqual(manifest['build_method'], 'incremental' if incremental else 'full-repack')
+                self.assertEqual(build_source.exists(), not incremental)
                 return manifest['changes']
 
             baseline_changes = {builder[name] for name in ('CAM', 'FLOAT', 'LIB', 'PROP')}
-            self.assertEqual(set(build('camera', staged)), baseline_changes)
+            camera_changes = build('camera', staged)
+            self.assertEqual(set(camera_changes), baseline_changes)
+            self.assertEqual(build('camera-incremental', staged, ('--consume-base',)), camera_changes)
             self.assertEqual(set(build('egl', staged, ('--legacy-egl-experimental',))), baseline_changes | {builder['GUI']})
             isolation_changes = build('localtm', staged, ('--localtm-isolation',))
+            self.assertEqual(build('localtm-incremental', staged, ('--consume-base', '--localtm-isolation')),
+                             isolation_changes)
             self.assertEqual(isolation_changes[builder['FLOAT']]['after']['sha256'], sha(isolated))
             self.assertEqual(isolation_changes[builder['LIB']]['after']['xattrs']['SCHILY.xattr.security.selinux'],
                              'u:object_r:system_file:s0')
@@ -274,6 +285,9 @@ class CameraFixture(unittest.TestCase):
             build('wrong-xml', staged | {stage['FLOAT']: isolated}, error='Candidate content mismatch')
             build('invalid-manifest', staged | {'manifest.json': b'{"changes": {}}'}, error='Candidate manifest')
             build('invalid-sums', staged | {'SHA256SUMS': b''}, error='Candidate SHA256SUMS')
+            build('invalid-incremental', staged | {'SHA256SUMS': b''}, ('--consume-base',),
+                  error='Candidate SHA256SUMS')
+            self.assertTrue((tmp / 'invalid-incremental-disposable.img').exists())
             without_isolation = {p: data for p, data in staged.items() if p != stage['ISOLATION']}
             build('missing-isolation', without_isolation, ('--localtm-isolation',), error=stage['ISOLATION'])
 

@@ -93,12 +93,37 @@ def verify_changes(before, after, replacements, lib_info, lib_data):
             for path in sorted(set(replacements) | {LIB})}
 
 
+def incremental_tar(source, replacements, lib_info, lib_data):
+    def entry(path):
+        nid = int(re.search(rb'NID:\s*(\d+)', source.read('--path=' + path))[1])
+        name = '.' + path.rstrip('/')
+        return source.attributes(nid, name)
+
+    parents = {str(parent) for name in (*replacements, LIB) for parent in P(name).parents}
+    layers = io.BytesIO()
+    with tarfile.open(fileobj=layers, mode='w', format=tarfile.PAX_FORMAT) as tar:
+        for path in sorted(parents):
+            info, mode, _ = entry(path)
+            need(stat.S_ISDIR(mode), 'Expected a directory: ' + path)
+            info.type = tarfile.DIRTYPE
+            tar.addfile(info)
+        for path, data in sorted(replacements.items()):
+            info, mode, _ = entry(path)
+            need(stat.S_ISREG(mode), 'Expected a regular file: ' + path)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        tar.addfile(lib_info, io.BytesIO(lib_data))
+    return layers.getvalue()
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     for x in ('source','candidate','output'): ap.add_argument(x,type=P)
     ap.add_argument('--repo',type=P,required=True); ap.add_argument('--erofs',type=P,required=True)
     ap.add_argument('--legacy-egl-experimental',action='store_true',help='Explicit opt-in: unverified H2B DEFAULT fallback; requires Android linker/boot and export tests')
     ap.add_argument('--localtm-isolation',action='store_true',help='Diagnostic only: omit the LocalTM feature token; not a release fix')
+    ap.add_argument('--consume-base', action='store_true',
+                    help='Use a disposable base copied to the output filesystem for an incremental build')
     a=ap.parse_args()
     need(not (a.localtm_isolation and a.legacy_egl_experimental),'Run LocalTM isolation separately from EGL to avoid confounding the tests')
     need(fsha(a.source)==BASE,'Wrong 1.0.4 source image')
@@ -170,17 +195,31 @@ def main():
     env=dict(os.environ,SOURCE_DATE_EPOCH=str(timestamp))
     temp = a.output.with_name(a.output.name + '.partial')
     manifest_temp = manifest_path.with_name(manifest_path.name + '.partial')
+    layer = None
+    if a.consume_base:
+        original = a.source.lstat()
+        need(stat.S_ISREG(original.st_mode) and original.st_nlink == 1
+             and original.st_dev == a.output.parent.stat().st_dev,
+             'Incremental build needs a disposable regular file on the output filesystem')
+        layer = incremental_tar(src, changes, info, data)
     with temp.open('xb'):
         pass
     wrote_manifest = False
+    consumed_base = False
     try:
         need(not a.output.exists() and not manifest_path.exists(), 'Output or manifest already exists')
-        with subprocess.Popen([a.erofs/'mkfs.erofs','-zlz4hc,level=12','-C65536','-U',fsuuid,'--tar=f',temp],stdin=subprocess.PIPE,env=env) as proc:
-            with tarfile.open(fileobj=proc.stdin,mode='w|',format=tarfile.PAX_FORMAT) as tar:
-                src.emit(tar,src.root(),'.')
-                tar.addfile(info,io.BytesIO(data))
-            proc.stdin.close()
-            need(proc.wait()==0,'Repack failed')
+        mkfs = [a.erofs/'mkfs.erofs', '-zlz4hc,level=12', '-U', fsuuid, '--tar=f']
+        if layer is not None:
+            a.source.rename(temp)
+            consumed_base = True
+            subprocess.run([*mkfs, '--incremental=data', temp], input=layer, env=env, check=True)
+        else:
+            with subprocess.Popen([*mkfs, '-C65536', temp],stdin=subprocess.PIPE,env=env) as proc:
+                with tarfile.open(fileobj=proc.stdin,mode='w|',format=tarfile.PAX_FORMAT) as tar:
+                    src.emit(tar,src.root(),'.')
+                    tar.addfile(info,io.BytesIO(data))
+                proc.stdin.close()
+                need(proc.wait()==0,'Repack failed')
         need(0<temp.stat().st_size<=CAP,'Partition size limit exceeded')
         subprocess.run([a.erofs/'fsck.erofs',temp],check=True)
         dst=E(a.erofs/'dump.erofs',temp)
@@ -197,6 +236,7 @@ def main():
             wrote_manifest = True
             json.dump({'variant': variant, 'base_sha256': BASE, 'image_sha256': digest,
                        'image_bytes': size, 'uuid': fsuuid, 'changes': manifest_changes,
+                       'build_method': 'incremental' if consumed_base else 'full-repack',
                        'hardware_verified': False}, manifest_file, indent=2)
             manifest_file.write('\n')
         manifest_temp.rename(manifest_path)
@@ -207,7 +247,9 @@ def main():
             raise
         print('EXPERIMENTAL', variant, a.output, size, digest)
     finally:
-        temp.unlink(missing_ok=True)
+        # Keep a consumed base under its partial name if repacking or validation fails.
+        if not consumed_base:
+            temp.unlink(missing_ok=True)
         if wrote_manifest:
             manifest_temp.unlink(missing_ok=True)
 if __name__=='__main__': main()
