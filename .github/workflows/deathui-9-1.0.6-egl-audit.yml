@@ -14,6 +14,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install and verify ARM64 disassembly tools before downloading ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils-aarch64-linux-gnu
+          command -v aarch64-linux-gnu-objdump
+          aarch64-linux-gnu-objdump --version
+          command -v readelf
+          command -v strings
       - name: Retrieve pinned 1.0.4 reference system (same native files as 1.0.5)
         shell: bash
         run: |
@@ -87,11 +97,27 @@ jobs:
           PY
           sudo chown -R "$(id -u):$(id -g)" out
           cat out/inventory.tsv
+      - name: Verify raw components independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          find components -type f -print0 | sort -z | xargs -0 sha256sum > RAW-SHA256SUMS
+          sha256sum -c RAW-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-legacy-encoder-raw-components
+          path: |
+            out/components/
+            out/inventory.tsv
+            out/RAW-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
       - name: Locate exact present-mode failure and HIDL producer implementation
         shell: bash
         run: |
           set -euo pipefail
-          command -v llvm-objdump
+          command -v aarch64-linux-gnu-objdump
           mkdir -p out/analysis
           while IFS= read -r -d '' f; do
             name=$(echo "$f" | sed 's|/|_|g')
@@ -99,7 +125,7 @@ jobs:
             strings -a -t x "$f" | grep -iE 'present.?mode|consumerusage|surface config|H2BGraphicBufferProducer|input.?surface|bufferqueue|native_window' > "out/analysis/$name.strings.txt" || true
             case "$(basename "$f")" in
               libvulkan.so|libgui.so|libnativewindow.so|libcodec2_hidl_client@1.*.so)
-                llvm-objdump -d --demangle "$f" > "out/analysis/$name.disassembly.txt"
+                aarch64-linux-gnu-objdump -d --demangle "$f" > "out/analysis/$name.disassembly.txt"
                 ;;
             esac
           done < <(find out/components -type f -print0)
@@ -108,7 +134,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: DeathUI9-legacy-encoder-surface-audit
-          path: out/
+          path: |
+            out/analysis/
+            out/inventory.tsv
+            out/SHA256SUMS
           compression-level: 6
           if-no-files-found: error
           retention-days: 14
