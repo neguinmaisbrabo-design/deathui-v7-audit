@@ -1,0 +1,51 @@
+name: Build standalone encoder surface diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths:
+      - tools/diagnostics/EncoderSurfaceProbe.java
+      - .github/workflows/deathui-encoder-probe.yml
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile with installed Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          test -d "$sdk/platforms"
+          jar=$(find "$sdk/platforms" -name android.jar | sort -V | tail -n1)
+          d8=$(find "$sdk/build-tools" -maxdepth 2 -type f -name d8 | sort -V | tail -n1)
+          test -f "$jar"
+          test -x "$d8"
+          echo "SDK: $jar; D8: $d8"
+          mkdir -p classes dex out
+          javac --release 8 -cp "$jar" -d classes tools/diagnostics/EncoderSurfaceProbe.java
+          "$d8" --min-api 34 --lib "$jar" --output dex $(find classes -name '*.class')
+          test -s dex/classes.dex
+          (cd dex && zip -0 ../out/encoder-surface-probe.jar classes.dex)
+          unzip -t out/encoder-surface-probe.jar
+          cp tools/diagnostics/EncoderSurfaceProbe.java out/
+          cat > out/README.txt <<'EOF'
+          Diagnostic only. No Android settings changes. Requires an A55 with the Exynos Codec2 encoders and a working app_process environment. Copy jar to /data/local/tmp with mode 0444, then use:
+          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 45 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe avc'
+          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 45 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe hevc'
+          Run separately before and after the EGL candidate, same kernel and ROM settings.
+          A PASS requires 30 output buffers with nonzero encoded data and EOS. This does not decode the output or prove the third-party app uses the identical EGL route.
+          If app_process is denied by framework attribution/permissions, the result is inconclusive; do not change SELinux or permissions.
+          EOF
+          (cd out && sha256sum *.jar *.java *.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI-encoder-surface-probe
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
