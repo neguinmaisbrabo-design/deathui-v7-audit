@@ -22,7 +22,9 @@ def main():
     for x in ('source','candidate','output'): ap.add_argument(x,type=P)
     ap.add_argument('--repo',type=P,required=True); ap.add_argument('--erofs',type=P,required=True)
     ap.add_argument('--legacy-egl-experimental',action='store_true',help='Explicit opt-in: unverified H2B DEFAULT fallback; requires Android linker/boot and export tests')
+    ap.add_argument('--localtm-isolation',action='store_true',help='Diagnostic only: omit the LocalTM feature token; not a release fix')
     a=ap.parse_args()
+    need(not (a.localtm_isolation and a.legacy_egl_experimental),'Run LocalTM isolation separately from EGL to avoid confounding the tests')
     need(fsha(a.source)==BASE,'Wrong 1.0.4 source image')
     need(not a.output.exists(),'Output already exists')
     E=runpy.run_path(str(a.repo/'tools/merge-system-ext.py'))['Erofs']
@@ -41,6 +43,14 @@ def main():
         need(z.testzip() is None,'Invalid candidate archive')
         need(z.read(CAM.lstrip('/'))==expected_cam,'Camera mismatch')
         need(z.read(FLOAT.lstrip('/'))==expected_float,'Floating feature mismatch')
+        if a.localtm_isolation:
+            need(sha(expected_float)=='b49e46f17cca9b9b97c4c13f9c5bd8680c8bb7822a32718bb01026d355f69d48','Unknown MFHDR XML')
+            token=b',localtm.samsung.v1_1'
+            need(expected_float.count(token)==1,'Unexpected LocalTM feature count')
+            isolated=expected_float.replace(token,b'',1)
+            need(sha(isolated)=='830e4a5724775859cf9da5ec3875e39c85270fedd4f55b01edf181347e8da3a6','Unexpected isolation XML')
+            need(z.read('test-only/floating_feature.localtm-isolation.xml')==isolated,'Isolation candidate mismatch')
+            expected_float=isolated
         data=z.read(LIB.lstrip('/'))
         need(sha(data)==hdr['LIB_SHA'],'Wrong HDR library')
     prop=read(PROP)
@@ -114,6 +124,7 @@ def main():
         with temp.open('rb') as f:
             f.seek(1072); need(str(uuid.UUID(bytes=f.read(16)))==fsuuid,'UUID changed')
         temp.rename(a.output)
-        print('EXPERIMENTAL camera + legacy EGL system' if a.legacy_egl_experimental else 'EXPERIMENTAL camera-only system',a.output,a.output.stat().st_size,fsha(a.output))
+        variant='LocalTM isolation TEST ONLY' if a.localtm_isolation else ('camera + legacy EGL' if a.legacy_egl_experimental else 'camera-only')
+        print('EXPERIMENTAL '+variant,a.output,a.output.stat().st_size,fsha(a.output))
     finally: temp.unlink(missing_ok=True)
 if __name__=='__main__': main()
