@@ -1,0 +1,108 @@
+name: DeathUI 9 consolidated native and connectivity inputs
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.6-native-inputs.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve pinned 1.0.4 reference system (same native files as 1.0.5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          curl -fL --retry 3 --retry-all-errors --max-time 60 -sS -o parts.sha256 "$base/SHA256SUMS"
+          python3 - "$archive" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path('parts.sha256').read_text().splitlines()
+          expected = {sys.argv[1]+'.part'+f'{i:02}' for i in range(1,5)}
+          found = {}
+          for line in lines:
+              m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+              if not m or m[2] in found:
+                  raise SystemExit('Invalid or duplicate checksum line: '+line)
+              found[m[2]] = m[1]
+          if set(found) != expected:
+              raise SystemExit('Unexpected release manifest entries: '+repr(set(found)))
+          print('All four release checksum entries validated before download.')
+          PY
+          test ! -e "$archive"
+          for i in 01 02 03 04; do
+            part="$archive.part$i"
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part" && sha256sum --ignore-missing -c parts.sha256; then
+                verified=true
+                break
+              fi
+              if [ -f "$part" ]; then sha256sum "$part"; stat -c '%s bytes' "$part"; fi
+            done
+            test "$verified" = true
+            cat "$part" >> "$archive"
+            rm "$part"
+          done
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c -
+          unzip -p "$archive" system.img > system.img
+          echo 'be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262  system.img' | sha256sum -c -
+          rm "$archive"
+      - name: Extract exact donor components once and inventory relevant configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rom-root"
+          mkdir -p "$root" out
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$RUNNER_TEMP/system.img" "$root"
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import hashlib,pathlib,re,shutil,sys,zipfile
+          root=pathlib.Path(sys.argv[1])
+          out=pathlib.Path('out')
+          wanted={
+            'system/app/SmartCapture/SmartCapture.apk':'6c02eed4b2139e46a7579df798d23cf21755e37d2b42442ed26d8ffa8ebc2ab5',
+            'system/priv-app/PhotoEditor_AIFull/PhotoEditor_AIFull.apk':'37238208de4dbc365ba6f42cd9a7daec856d759a80411b00fcb158b97f66e0e3',
+            'system/apex/com.android.bt.apex':'6ab0d4f19c360fedbd50c57b603d052335742aaa41bfcb44dd32ba8f3b351668',
+          }
+          def sha(p):
+              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          for rel,h in wanted.items():
+              src=root/rel
+              if sha(src)!=h: raise SystemExit('Unexpected input: '+rel)
+              dst=out/'components'/rel
+              dst.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(src,dst)
+              with zipfile.ZipFile(dst) as z:
+                  if z.testzip(): raise SystemExit('Invalid ZIP '+rel)
+          native=re.compile(r'petdetector|liblocaltm|libarcsoft_photoeditor|libenn_wrapper|libsrib|libopencv.camera|libhigh_dynamic_range',re.I)
+          config=re.compile(r'(media_(profiles|codecs).*\.xml|audio_policy.*\.xml|.*(?:sdhms|siop|thermal|powerhint|hyper|softap|wificond|wifi).*?\.(xml|json|conf|rc|jar|apk)|floating_feature\.xml|camera-feature\.xml|build\.prop|.*(?:petdetector|pcc).*?\.(txt|dat|json|nnc))$',re.I)
+          with (out/'inventory.tsv').open('w') as f:
+              print('path\tbytes\tsha256',file=f)
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file(): continue
+                  rel=str(p.relative_to(root))
+                  if not (native.search(p.name) or config.fullmatch(p.name)): continue
+                  print(rel,p.stat().st_size,sha(p),sep='\t',file=f)
+                  if native.search(p.name) or (p.suffix in ('.xml','.json','.conf','.rc','.prop','.dat','.txt') and p.stat().st_size<8*1024*1024):
+                      dst=out/'components'/rel
+                      dst.parent.mkdir(parents=True,exist_ok=True)
+                      shutil.copyfile(p,dst)
+          PY
+          sudo chown -R "$(id -u):$(id -g)" out
+          (cd out && find components -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-1.0.6-native-inputs
+          path: out/
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 14
