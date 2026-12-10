@@ -92,6 +92,7 @@ case "$phase" in
     capture nfc sh -c 'dumpsys nfc; sha256sum /apex/com.android.nfcservices/javalib/framework-nfc.jar'
     capture display sh -c 'dumpsys display | grep -Ei "aod|doze|brightness|refreshRate|screenState|DisplayDeviceInfo"'
     capture systemui-frames dumpsys gfxinfo com.android.systemui framestats
+    capture blur-controls sh -c 'for key in accessibility_reduce_transparency disable_window_blurs; do printf "%s=" "$key"; settings get global "$key"; done'
     capture ui-packages sh -c 'for p in com.sec.android.app.shealth com.google.android.cellbroadcastreceiver com.android.cellbroadcastreceiver com.sec.android.app.launcher com.android.systemui; do echo "$p"; pm path "$p"; dumpsys package "$p" | grep -E "versionName=|versionCode=|User 0:|enabledComponents:"; done'
     capture ui-events sh -c 'logcat -b main -b system -d -t 15000 | grep -Ei "NsdPickerActivity|_googlecast[.]_tcp|SamsungHealth|SHealth|ISehSem|CellBroadcast|Choreographer.*Skipped|SDHMS|siop_model"'
     ;;
