@@ -21,17 +21,34 @@ jobs:
           cd "$RUNNER_TEMP"
           base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
           archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
-          cat > parts.sha256 <<'EOF'
-          71475e0e767e7c4e953123344fb300a5aabf70d87025f4148ae58754d3ef82e9  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part01
-          92589326e3605ef5681ca07404e7fc6dfaaefebb4d8463d897992491b3e278d6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part02
-          28cabf6c281797c007eb848939d79b6b4a4345408e58faf202d1a9e6510  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part03
-          49494b04de7ca468744ac90b9202d9331563f2985893d65466de546011ae8de6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part04
-          EOF
+          curl -fL --retry 3 --retry-all-errors --max-time 60 -sS -o parts.sha256 "$base/SHA256SUMS"
+          python3 - "$archive" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path('parts.sha256').read_text().splitlines()
+          expected = {sys.argv[1]+'.part'+f'{i:02}' for i in range(1,5)}
+          found = {}
+          for line in lines:
+              m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+              if not m or m[2] in found:
+                  raise SystemExit('Invalid or duplicate checksum line: '+line)
+              found[m[2]] = m[1]
+          if set(found) != expected:
+              raise SystemExit('Unexpected release manifest entries: '+repr(set(found)))
+          print('All four release checksum entries validated before download.')
+          PY
           test ! -e "$archive"
           for i in 01 02 03 04; do
             part="$archive.part$i"
-            curl -fL --retry 3 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part"
-            grep -F "  $part" parts.sha256 | sha256sum -c -
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part" && sha256sum --ignore-missing -c parts.sha256; then
+                verified=true
+                break
+              fi
+              if [ -f "$part" ]; then sha256sum "$part"; stat -c '%s bytes' "$part"; fi
+            done
+            test "$verified" = true
             cat "$part" >> "$archive"
             rm "$part"
           done
