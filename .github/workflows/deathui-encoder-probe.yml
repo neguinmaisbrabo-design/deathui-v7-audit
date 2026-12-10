@@ -36,10 +36,11 @@ jobs:
           cp tools/diagnostics/EncoderSurfaceProbe.java out/
           cat > out/README.txt <<'EOF'
           Diagnostic only. No Android settings changes. Requires an A55 with the Exynos Codec2 encoders and a working app_process environment. Copy jar to /data/local/tmp with mode 0444, then use:
-          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 45 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe avc'
-          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 45 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe hevc'
+          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 60 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe avc --decode'
+          su -c 'CLASSPATH=/data/local/tmp/encoder-surface-probe.jar timeout 60 app_process /system/bin dev.deathui.diagnostics.EncoderSurfaceProbe hevc --decode'
           Run separately before and after the EGL candidate, same kernel and ROM settings.
-          A PASS requires 30 output buffers with nonzero encoded data and EOS. This does not decode the output or prove the third-party app uses the identical EGL route.
+          A PASS with --decode requires 30 encoded buffers and 30 decoded frames with matching presentation timestamps, plus EOS for both codecs.
+          Omit --decode to measure only encoder output. Confirm each third-party application's recording and export separately.
           If app_process is denied by framework attribution/permissions, the result is inconclusive; do not change SELinux or permissions.
           EOF
           (cd out && sha256sum *.jar *.java *.txt > SHA256SUMS && sha256sum -c SHA256SUMS)

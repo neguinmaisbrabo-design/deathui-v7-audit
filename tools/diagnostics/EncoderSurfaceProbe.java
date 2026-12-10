@@ -11,6 +11,11 @@ import android.opengl.EGLExt;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.view.Surface;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /** Isolate encoder input Surface + EGL from Camera and third-party applications.
  * No file writes, network, system changes or signature modifications.
@@ -18,10 +23,33 @@ import android.view.Surface;
 public final class EncoderSurfaceProbe {
     private static final int W = 320, H = 240, FPS = 30;
     private static final int RECORDABLE_ANDROID = 0x3142;
+    private static final int FRAME_COUNT = 30;
+    private static final int MAX_ENCODED_BYTES = 16 * 1024 * 1024;
     private static void check(boolean ok, String stage) {
         if (!ok) throw new IllegalStateException(stage + " EGL=0x" + Integer.toHexString(EGL14.eglGetError()));
     }
+    private static final class AccessUnit {
+        final byte[] data;
+        final long pts;
+
+        AccessUnit(ByteBuffer source, MediaCodec.BufferInfo info) {
+            ByteBuffer window = source.duplicate();
+            window.position(info.offset);
+            window.limit(info.offset + info.size);
+            data = new byte[info.size];
+            window.get(data);
+            pts = info.presentationTimeUs;
+        }
+    }
+
     private static final class Output {
+        final List<AccessUnit> units;
+        MediaFormat format;
+
+        Output(boolean decode) {
+            units = decode ? new ArrayList<AccessUnit>() : null;
+        }
+
         int frames, config;
         boolean eos;
         long bytes;
@@ -32,7 +60,8 @@ public final class EncoderSurfaceProbe {
                 int i = c.dequeueOutputBuffer(info, n == 0 ? waitUs : 0);
                 if (i == MediaCodec.INFO_TRY_AGAIN_LATER) return;
                 if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    System.out.println("FORMAT " + c.getOutputFormat());
+                    format = c.getOutputFormat();
+                    System.out.println("FORMAT " + format);
                     continue;
                 }
                 if (i < 0) continue;
@@ -44,6 +73,12 @@ public final class EncoderSurfaceProbe {
                         prevPts = info.presentationTimeUs;
                         frames++;
                         bytes += info.size;
+                        if (units != null) {
+                            if (bytes > MAX_ENCODED_BYTES) {
+                                throw new IllegalStateException("Encoder output exceeded diagnostic buffer limit");
+                            }
+                            units.add(new AccessUnit(c.getOutputBuffer(i), info));
+                        }
                     }
                     eos |= (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 } finally { c.releaseOutputBuffer(i, false); }
@@ -51,11 +86,92 @@ public final class EncoderSurfaceProbe {
             }
         }
     }
+    private static void verifyDecodedFrames(String mime, Output output) throws Exception {
+        if (output.format == null || !output.format.containsKey("csd-0")) {
+            throw new IllegalStateException("Encoder format has no codec initialization data");
+        }
+        MediaFormat input = MediaFormat.createVideoFormat(mime, W, H);
+        for (int i = 0; output.format.containsKey("csd-" + i); i++) {
+            String key = "csd-" + i;
+            input.setByteBuffer(key, output.format.getByteBuffer(key).duplicate());
+        }
+
+        MediaCodec decoder = MediaCodec.createDecoderByType(mime);
+        boolean started = false;
+        try {
+            decoder.configure(input, null, null, 0);
+            decoder.start();
+            started = true;
+            System.out.println("DECODER_RUNNING " + decoder.getName());
+            Set<Long> timestamps = new HashSet<>();
+            for (AccessUnit unit : output.units) {
+                timestamps.add(unit.pts);
+            }
+            if (timestamps.size() != FRAME_COUNT) {
+                throw new IllegalStateException("Unexpected encoder timestamp count");
+            }
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            int nextUnit = 0;
+            int frames = 0;
+            boolean inputEos = false;
+            boolean outputEos = false;
+            long deadline = System.nanoTime() + 15000000000L;
+            while (!outputEos && System.nanoTime() < deadline) {
+                if (!inputEos) {
+                    int index = decoder.dequeueInputBuffer(1000);
+                    if (index >= 0) {
+                        if (nextUnit < output.units.size()) {
+                            AccessUnit unit = output.units.get(nextUnit++);
+                            ByteBuffer buffer = decoder.getInputBuffer(index);
+                            buffer.clear();
+                            buffer.put(unit.data);
+                            decoder.queueInputBuffer(index, 0, unit.data.length, unit.pts, 0);
+                        } else {
+                            decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputEos = true;
+                        }
+                    }
+                }
+                int index = decoder.dequeueOutputBuffer(info, 10000);
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat format = decoder.getOutputFormat();
+                    if (format.getInteger(MediaFormat.KEY_WIDTH) != W ||
+                            format.getInteger(MediaFormat.KEY_HEIGHT) != H) {
+                        throw new IllegalStateException("Unexpected decoded dimensions: " + format);
+                    }
+                } else if (index >= 0) {
+                    try {
+                        if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            if (!timestamps.remove(info.presentationTimeUs)) {
+                                throw new IllegalStateException("Unmatched decoded timestamp: " + info.presentationTimeUs);
+                            }
+                            frames++;
+                        }
+                        outputEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    } finally {
+                        decoder.releaseOutputBuffer(index, false);
+                    }
+                }
+            }
+            System.out.println("DECODE_RESULT frames=" + frames + " eos=" + outputEos);
+            if (!outputEos || frames != FRAME_COUNT || !timestamps.isEmpty()) {
+                throw new IllegalStateException("Incomplete decoded output");
+            }
+        } finally {
+            try { if (started) decoder.stop(); } finally { decoder.release(); }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
-        if (args.length != 1 || !("avc".equals(args[0]) || "hevc".equals(args[0]))) {
-            throw new IllegalArgumentException("Use avc or hevc");
+        if (args.length < 1 || args.length > 2 ||
+                !("avc".equals(args[0]) || "hevc".equals(args[0])) ||
+                (args.length == 2 && !"--decode".equals(args[1]))) {
+            throw new IllegalArgumentException("Use avc|hevc [--decode]");
         }
         String kind = args[0];
+        boolean decode = args.length == 2;
+        String mime = "video/" + kind;
+        Output output = new Output(decode);
         String name = "c2.exynos." + ("avc".equals(kind) ? "h264" : "hevc") + ".encoder";
         MediaCodec codec = null;
         Surface input = null;
@@ -66,7 +182,7 @@ public final class EncoderSurfaceProbe {
         try {
             System.out.println("CREATE " + name);
             codec = MediaCodec.createByCodecName(name);
-            MediaFormat f = MediaFormat.createVideoFormat("video/" + kind, W, H);
+            MediaFormat f = MediaFormat.createVideoFormat(mime, W, H);
             f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             f.setInteger(MediaFormat.KEY_BIT_RATE, 1000000);
             f.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
@@ -93,11 +209,10 @@ public final class EncoderSurfaceProbe {
             System.out.println("WINDOW_SURFACE_OK");
             check(EGL14.eglMakeCurrent(d,s,s,c),"eglMakeCurrent");
             System.out.println("GL_RENDERER " + GLES20.glGetString(GLES20.GL_RENDERER));
-            Output output = new Output();
             GLES20.glViewport(0,0,W,H);
-            for (int i=0;i<30;i++) {
+            for (int i=0;i<FRAME_COUNT;i++) {
                 output.drain(codec,0);
-                GLES20.glClearColor(i/29.0f,0.25f,1-i/29.0f,1);
+                GLES20.glClearColor(i/(FRAME_COUNT-1.0f),0.25f,1-i/(FRAME_COUNT-1.0f),1);
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
                 if (GLES20.glGetError()!=GLES20.GL_NO_ERROR) throw new IllegalStateException("glClear");
                 check(EGLExt.eglPresentationTimeANDROID(d,s,1000000000L+i*1000000000L/FPS),"eglPresentationTimeANDROID");
@@ -108,8 +223,7 @@ public final class EncoderSurfaceProbe {
             long deadline=System.nanoTime()+15000000000L;
             while (!output.eos && System.nanoTime()<deadline) output.drain(codec,100000);
             System.out.println("RESULT frames="+output.frames+" bytes="+output.bytes+" config="+output.config+" eos="+output.eos);
-            if (!output.eos || output.frames!=30 || output.bytes<=0) throw new IllegalStateException("Incomplete encoder output");
-            System.out.println("PASS "+kind);
+            if (!output.eos || output.frames!=FRAME_COUNT || output.bytes<=0) throw new IllegalStateException("Incomplete encoder output");
         } finally {
             if (d!=EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(d,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT);
@@ -123,5 +237,7 @@ public final class EncoderSurfaceProbe {
             }
             if (input!=null) input.release();
         }
+        if (decode) verifyDecodedFrames(mime, output);
+        System.out.println("PASS " + kind + (decode ? " decoded" : ""));
     }
 }

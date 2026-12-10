@@ -4,8 +4,8 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo 'Run with su'; exit 1; }
 phase="${1:-}"
 case "$phase" in
-  before|camera|localtm|smartcapture|editor|bluetooth|hotspot|recording|radio|radio-restart-control|thermal|after) ;;
-  *) echo 'Usage: validate-1.0.6-regression.sh before|camera|localtm|smartcapture|editor|bluetooth|hotspot|recording|radio|radio-restart-control|thermal|after'; exit 2 ;;
+  before|camera|localtm|smartcapture|editor|bluetooth|hotspot|recording|radio|radio-restart-control|thermal|ui|after) ;;
+  *) echo 'Usage: validate-1.0.6-regression.sh before|camera|localtm|smartcapture|editor|bluetooth|hotspot|recording|radio|radio-restart-control|thermal|ui|after'; exit 2 ;;
 esac
 out="/sdcard/Download/DeathUI106-${phase}-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
@@ -87,6 +87,13 @@ case "$phase" in
     printf '%s\n' "$phase" > "$out/radio-context.txt"
     capture radio-processes sh -c 'date; uptime; ps -A -o PID,ETIME,NAME | grep -Ei "zygote|ril|radio|modem"; getprop | grep -Ei "init[.]svc[.].*(ril|radio|zygote)"'
     capture radio sh -c 'logcat -b radio -d -t 4000 | grep -Ei "rild|service died|RADIO_NOT_AVAILABLE|reset|modem|fatal"'
+    ;;
+  ui)
+    capture nfc sh -c 'dumpsys nfc; sha256sum /apex/com.android.nfcservices/javalib/framework-nfc.jar'
+    capture display sh -c 'dumpsys display | grep -Ei "aod|doze|brightness|refreshRate|screenState|DisplayDeviceInfo"'
+    capture systemui-frames dumpsys gfxinfo com.android.systemui framestats
+    capture ui-packages sh -c 'for p in com.sec.android.app.shealth com.google.android.cellbroadcastreceiver com.android.cellbroadcastreceiver com.sec.android.app.launcher com.android.systemui; do echo "$p"; pm path "$p"; dumpsys package "$p" | grep -E "versionName=|versionCode=|User 0:|enabledComponents:"; done'
+    capture ui-events sh -c 'logcat -b main -b system -d -t 15000 | grep -Ei "NsdPickerActivity|_googlecast[.]_tcp|SamsungHealth|SHealth|ISehSem|CellBroadcast|Choreographer.*Skipped|SDHMS|siop_model"'
     ;;
   thermal|before|after)
     capture thermal dumpsys thermalservice
