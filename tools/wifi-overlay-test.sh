@@ -78,7 +78,9 @@ cmd_remove() {
 soft_ap_5g_channels() {
     # A historical nonempty list does not prove current AP capability.
     # Prefer the last timestamped capability update; an empty list is meaningful.
-    dumpsys wifi 2>/dev/null | grep 'CMD_UPDATE_AP_CAPABILITY' | grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]' | tail -n 1 | sed 's/.*\[//; s/\]$//'
+    line=$(dumpsys wifi 2>/dev/null | grep 'CMD_UPDATE_AP_CAPABILITY' | grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]' | tail -n 1)
+    [ -n "$line" ] || { echo UNKNOWN; return; }
+    printf '%s\n' "$line" | sed 's/.*\[//; s/\]$//'
 }
 
 cmd_fallback() {
@@ -87,10 +89,14 @@ cmd_fallback() {
     pm path "$FALLBACK" >/dev/null 2>&1 || die "$FALLBACK is not installed in this image"
     case $action in
         on)
+            # WifiInjector deliberately forces the new backend if wificond is absent.
+            # Do not claim the RRO can select legacy mode on such a device.
+            [ "$(getprop init.svc.wificond)" = running ] || die "legacy wificond is not running; do not force the backend overlay"
             if [ "$force" != --force ]; then
                 case "$(overlay_state "$BAND")" in *"[x]"*) ;; *) die "the band overlay is not active; run status and send the results first (or use --force)";; esac
                 [ "$(cmd wifi status 2>/dev/null | grep -c 'Wifi is enabled')" -ge 1 ] || die "turn Wi-Fi on first, so the 5 GHz channel list can be checked (or use --force)"
                 ch=$(soft_ap_5g_channels)
+                [ "$ch" != UNKNOWN ] || die "no recorded capability update; capture status after Wi-Fi initializes"
                 [ -z "$ch" ] || die "5 GHz SoftAP channels are already listed ($ch); the fallback is not needed (use --force to test it anyway)"
             fi
             cmd overlay enable --user 0 "$FALLBACK" || die "could not enable $FALLBACK"
@@ -150,6 +156,7 @@ cmd_status() {
     } > "$out/wifi.txt" 2>&1
     logcat -d -b main -b system -v threadtime 2>&1 | grep -Ei 'OverlayManager|OverlayConfig|OverlayScanner|idmap2|Idmap|PackageManager.*(overlay|DeathUIWifi|deathui)|deathui\.a55|failed to find target package' | tail -n 400 > "$out/overlay-errors.txt"
 
+    logcat -d -b main -b system -v threadtime 2>&1 | grep -Ei 'useWificond:|Force enabling wificond migration|Wiphy index not recorded|Could not get wiphy info|WifiChipAidlImpl.*getUsableChannels|Filtered channel list for band' | tail -n 250 > "$out/channel-backend.txt"
     echo "Results: $out"
     if image_has_overlays; then
         echo "Wi-Fi overlays are built into this system image (band static; wificond fallback off unless enabled)."
