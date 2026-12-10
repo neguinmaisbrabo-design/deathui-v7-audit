@@ -1,0 +1,73 @@
+name: BYI4 Bluetooth audio and HyPer policy audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-byi4-audio-power-audit.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve verified stock vendor image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p audit "$RUNNER_TEMP/vendor-root"
+          curl -fL --retry 3 --retry-all-errors --max-time 600 -o "$RUNNER_TEMP/vendor.img" \
+            https://github.com/DeathThoughts/deathui-v7-audit/releases/download/BYI4-OTA/A556E-BYI4-vendor.img
+          echo "77808534a62c6a8cf743569bbc3b1bca697c0124c3264d8f7bee82246c16a96d  $RUNNER_TEMP/vendor.img" | sha256sum -c
+          file "$RUNNER_TEMP/vendor.img" | tee audit/image-format.txt
+          if [ "$(od -An -tx4 -N4 "$RUNNER_TEMP/vendor.img" | tr -d ' \n')" = ed26ff3a ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y android-sdk-libsparse-utils
+            simg2img "$RUNNER_TEMP/vendor.img" "$RUNNER_TEMP/vendor.raw"
+          else
+            mv "$RUNNER_TEMP/vendor.img" "$RUNNER_TEMP/vendor.raw"
+          fi
+          file "$RUNNER_TEMP/vendor.raw" | tee -a audit/image-format.txt
+      - name: Extract verified audio, media and power policy references
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vendor-root"
+          img="$RUNNER_TEMP/vendor.raw"
+          case "$(blkid -p -s TYPE -o value "$img")" in
+            ext4) sudo mount -t ext4 -o loop,ro,noload,nosuid,nodev,noexec "$img" "$root" ;;
+            erofs) sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$img" "$root" ;;
+            *) exit 1 ;;
+          esac
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import pathlib, hashlib, re, shutil, sys
+          root=pathlib.Path(sys.argv[1])
+          out=pathlib.Path('audit')
+          cfg=re.compile(r'^(?:audio_policy.*|bluetooth_audio_policy.*|hearing_aid_audio_policy.*|media_profiles.*|media_codecs.*|situation_audio_policy.*|.*(?:hyper|thermal|powerhint).*)\.(?:xml|json|conf|rc)$',re.I)
+          lib=re.compile(r'^(?:android\.hardware\.bluetooth@1\.0-impl|libsehbluetooth_audio_session_aidl|vendor\.samsung\.hardware\.bluetooth\.audio(?:-V2-ndk|-impl))\.so$')
+          with (out/'inventory.tsv').open('w') as index:
+              print('path\tbytes\tsha256',file=index)
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file(): continue
+                  rel=p.relative_to(root)
+                  if not (str(rel)=='build.prop' or (rel.parts[0]=='etc' and (cfg.fullmatch(p.name) or str(rel).startswith('etc/hyper/'))) or lib.fullmatch(p.name)): continue
+                  dest=out/'components'/rel
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,dest)
+                  with dest.open('rb') as f: h=hashlib.file_digest(f,'sha256').hexdigest()
+                  print(rel,dest.stat().st_size,h,sep='\t',file=index)
+          for name in ('build.prop','etc/audio_policy_configuration.xml','etc/bluetooth_audio_policy_configuration.xml','etc/hyper/config_chipset.json','etc/hyper/config_vendor.json'):
+              if not (out/'components'/name).is_file(): raise SystemExit('Missing '+name)
+          PY
+          sudo chown -R "$(id -u):$(id -g)" audit
+          cat audit/inventory.tsv
+          grep -Ei 'a2dp|bluetooth.*offload|sys\.perf|boost|thermal' audit/components/build.prop || true
+          grep -inE 'SF_GPU_MINLOCK|APP_START|GESTURE_DETECTED|AMS_APP_LAUNCH' audit/components/etc/hyper/*.json || true
+          (cd audit && find components -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BYI4-audio-power-reference
+          path: audit/
+          if-no-files-found: error
+          retention-days: 14
