@@ -4,7 +4,8 @@
 #   su -c 'sh /sdcard/Download/wifi-overlay-test.sh install /sdcard/Download/deathui-wifi-overlay-band.zip'
 #   su -c 'sh /sdcard/Download/wifi-overlay-test.sh remove'
 #   su -c 'sh /sdcard/Download/wifi-overlay-test.sh fallback on|off'   (images with built-in overlays)
-# install, remove and fallback take effect after a reboot. status only reads.
+# install, remove and fallback take effect after a reboot. status captures diagnostics;
+# its -n channel query uses the framework's temporary override, reset by the shell command.
 set -u
 ID=deathui_wifi_overlay_test
 MOD=/data/adb/modules/$ID
@@ -148,7 +149,15 @@ cmd_status() {
     {
         getprop init.svc.wificond
         cmd wifi status; cmd wifi get-country-code
-        echo '== nl80211 non-DFS 5 GHz query'; cmd wifi get-nl80211-channels-mhz 5
+        echo '== selected backend non-DFS 5 GHz query'; cmd wifi get-nl80211-channels-mhz 5
+        # The exact donor shell accepts -n, forces direct nl80211 for the query,
+        # and resets the override on success and exception. It does not force wificond.
+        if [ "$(getprop init.svc.wificond)" = running ] && cmd wifi status 2>/dev/null | grep -q 'Wifi is enabled'; then
+            echo '== forced direct nl80211 non-DFS 5 GHz query (temporary override)'; cmd wifi get-nl80211-channels-mhz 5 -n
+            echo '== selected backend after override reset'; cmd wifi get-nl80211-channels-mhz 5
+        else
+            echo 'Backend comparison skipped: requires initialized Wi-Fi and running wificond.'
+        fi
         echo '== allowed 5 GHz channel query'; cmd wifi get-allowed-channel -b 6
         echo '== active Wi-Fi APEX'; pm path com.android.wifi.resources; ls -ld /apex/com.android.wifi
         echo '== Wi-Fi module hashes'; sha256sum /apex/com.android.wifi/javalib/service-wifi.jar /system/system_ext/overlay/DeathUIWifi*/*.apk 2>&1
