@@ -1,0 +1,132 @@
+name: DeathUI V7 system component extraction
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-v7-system-components.yml]
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Prepare disk and download verified V7 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/ndk /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h .
+          cd "$RUNNER_TEMP"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui-v7
+          cat > v7-parts.sha256 <<'EOF'
+          f42db057894329c9ac47778608272d0746f9c4010eb6f7a6737ceacecb0a4e29  DeathUI-V7.zip.001
+          ce23e96044d5f381c4b5d96dcd69dae28f936959368656535298334a6b197cf1  DeathUI-V7.zip.002
+          2b5985ecf6819cff8cc9b80e8270e1a2d1d8f34b070254368024d056b60ba07c  DeathUI-V7.zip.003
+          45c46fa308a34ec7e8726422bc67f9da290a240ded3be5dd3a1cfcc2dc1703fd  DeathUI-V7.zip.004
+          EOF
+          test ! -e V7.zip
+          for i in 001 002 003 004; do
+            part=DeathUI-V7.zip.$i
+            curl -fL --retry 3 --retry-all-errors --max-time 900 -sS -o "$part" "$base/$part"
+            grep -F "  $part" v7-parts.sha256 | sha256sum -c -
+            cat "$part" >> V7.zip
+            rm "$part"
+          done
+          unzip -l V7.zip | tee "$GITHUB_WORKSPACE/zip-index.txt"
+      - name: Extract system partition only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import pathlib, zipfile, shutil
+          with zipfile.ZipFile('V7.zip') as z:
+              candidates = [i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name in ('system.img','system_a.img')]
+              if len(candidates) != 1:
+                  raise SystemExit(f'Expected one direct system image, found {[i.filename for i in candidates]}; see zip index')
+              i = candidates[0]
+              print('Extracting', i.filename, i.file_size)
+              with z.open(i) as src, open('system.img','xb') as dst:
+                  shutil.copyfileobj(src,dst,8*1024*1024)
+          PY
+          rm V7.zip
+          sha256sum system.img | tee "$GITHUB_WORKSPACE/system-image.sha256"
+          if [ "$(od -An -tx4 -N4 system.img | tr -d ' \n')" = ed26ff3a ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y android-sdk-libsparse-utils
+            simg2img system.img system.raw
+            rm system.img
+          else
+            mv system.img system.raw
+          fi
+          file system.raw
+      - name: Recover camera, SmartCapture, Bluetooth and Photo Editor components
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/components "$RUNNER_TEMP/v7-root"
+          root="$RUNNER_TEMP/v7-root"
+          img="$RUNNER_TEMP/system.raw"
+          case "$(blkid -p -s TYPE -o value "$img")" in
+            ext4) sudo mount -t ext4 -o loop,ro,noload,nosuid,nodev,noexec "$img" "$root" ;;
+            erofs) sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$img" "$root" ;;
+            *) file "$img"; exit 1 ;;
+          esac
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import hashlib, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          out = pathlib.Path('out')
+          libs = re.compile(r'mfhdr|aebhdr|hybrid.?hdr|dynamic.range|low.light.hdr|local.?tm|libsrib|libOpenCv.camera', re.I)
+          packages = re.compile(r'SmartCapture|SamsungCapture|SamsungCamera|PhotoEditor|PhotoRetouch|ImageEditor|com\.android\.bt(?:services)?|com\.samsung\.android\.bluetooth', re.I)
+          with (out/'component-index.tsv').open('w') as index, (out/'elf-dependencies.txt').open('w') as dyn, (out/'identity.txt').open('w') as identity, (out/'file-index.txt').open('w') as inventory:
+              print('Reference: DeathUI 8 Elite V7 port; NOT stock BYI4.', file=identity)
+              print('path\tbytes\tsha256', file=index)
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file():
+                      continue
+                  rel = p.relative_to(root)
+                  print('/'+str(rel), file=inventory)
+                  if p.name == 'build.prop':
+                      for line in p.read_text(errors='replace').splitlines():
+                          if re.match(r'ro\.(?:[a-z_]+\.)?build\.(?:fingerprint|version\.(?:release|incremental|sdk))=', line):
+                              print(f'{rel}: {line}', file=identity)
+                  if not ((p.suffix in ('.apk','.apex','.capex') and packages.search(str(rel))) or
+                          (p.suffix == '.so' and libs.search(p.name)) or
+                          p.name in ('camera-feature.xml','floating_feature.xml')):
+                      continue
+                  target = out/'components'/rel
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,target)
+                  with target.open('rb') as f:
+                      h=hashlib.file_digest(f,'sha256').hexdigest()
+                  print('/'+str(rel),target.stat().st_size,h,sep='\t',file=index)
+                  if p.suffix == '.so':
+                      print('\n### /'+str(rel),file=dyn)
+                      dyn.flush()
+                      subprocess.run(['readelf','-h','-d','--wide',str(target)],stdout=dyn,stderr=dyn,check=False)
+          PY
+          sudo chown -R "$(id -u):$(id -g)" out
+          cp zip-index.txt system-image.sha256 out/
+          cat out/identity.txt out/component-index.tsv
+          test -s out/component-index.tsv
+          (cd out && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI-V7-reference-components
+          path: out/
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DeathUI-V7-extraction-index
+          path: |
+            zip-index.txt
+            system-image.sha256
+            out/*.txt
+            out/*.tsv
+          if-no-files-found: ignore
+          retention-days: 7
