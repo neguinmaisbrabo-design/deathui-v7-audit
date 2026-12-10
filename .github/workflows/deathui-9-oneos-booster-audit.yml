@@ -1,0 +1,128 @@
+name: DeathUI 9 OneOS booster origin audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-oneos-booster-audit.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve pinned 1.0.4 reference system (same native files as 1.0.5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          curl -fL --retry 3 --retry-all-errors --max-time 60 -sS -o parts.sha256 "$base/SHA256SUMS"
+          python3 - "$archive" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path('parts.sha256').read_text().splitlines()
+          expected = {sys.argv[1]+'.part'+f'{i:02}' for i in range(1,5)}
+          found = {}
+          for line in lines:
+              m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+              if not m or m[2] in found:
+                  raise SystemExit('Invalid or duplicate checksum line: '+line)
+              found[m[2]] = m[1]
+          if set(found) != expected:
+              raise SystemExit('Unexpected release manifest entries: '+repr(set(found)))
+          print('All four release checksum entries validated before download.')
+          PY
+          test ! -e "$archive"
+          for i in 01 02 03 04; do
+            part="$archive.part$i"
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part" && sha256sum --ignore-missing -c parts.sha256; then
+                verified=true
+                break
+              fi
+              if [ -f "$part" ]; then sha256sum "$part"; stat -c '%s bytes' "$part"; fi
+            done
+            test "$verified" = true
+            cat "$part" >> "$archive"
+            rm "$part"
+          done
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c -
+          unzip -p "$archive" system.img > system.img
+          echo 'be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262  system.img' | sha256sum -c -
+          rm "$archive"
+      - name: Trace OneOS booster property references in the actual ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rom-root"
+          mkdir -p "$root" out
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$RUNNER_TEMP/system.img" "$root"
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import hashlib, mmap, pathlib, re, sys, zipfile
+          root=pathlib.Path(sys.argv[1])
+          out=pathlib.Path('out')
+          # Search exact keys and individual names, including UTF-16LE strings.
+          words=[b'sys.perf.fbooster',b'sys.perf.tbooster',b'sys.perf.viboost',b'fbooster',b'tbooster',b'viboost']
+          patterns={w.decode():re.compile(re.escape(w),re.I) for w in words}
+          patterns.update({w.decode()+':utf16le':re.compile(re.escape(w.decode().encode('utf-16le')),re.I) for w in words})
+          files=entries=0
+          errors=[]
+          matches=[]
+          def inspect(data,loc):
+              hits=[]
+              for key,p in patterns.items():
+                  offsets=[m.start() for m in p.finditer(data)]
+                  if offsets:
+                      hits.append((key,len(offsets),','.join(hex(i) for i in offsets[:40])))
+              if hits:
+                  h=hashlib.sha256(data).hexdigest()
+                  for key,count,offsets in hits:
+                      matches.append((loc,len(data),h,key,count,offsets))
+              return bool(hits)
+          with (out/'text-context.txt').open('w') as ctx:
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file() or p.stat().st_size==0: continue
+                  loc='/'+str(p.relative_to(root))
+                  files+=1
+                  try:
+                      with p.open('rb') as fh, mmap.mmap(fh.fileno(),0,access=mmap.ACCESS_READ) as m:
+                          hit=inspect(m,loc)
+                          if hit and (p.suffix in ('.rc','.prop','.sh','.xml','.conf','.json','.txt','.cfg','.ini') or loc.startswith('/system/bin/') and m[:2]==b'#!'):
+                              for n,line in enumerate(m[:].splitlines(),1):
+                                  if any(q.search(line) for q in patterns.values()):
+                                      print(f'{loc}:{n}: {line[:600].decode(errors="replace")}',file=ctx)
+                      if p.suffix in ('.apk','.jar','.zip','.apex','.capex'):
+                          with zipfile.ZipFile(p) as z:
+                              for item in z.infolist():
+                                  if item.is_dir() or not item.file_size: continue
+                                  # Inspect executable bytecode, ELF, scripts, resource tables and manifests.
+                                  if not re.search(r'\.(dex|so|xml|arsc|rc|prop|sh|json|conf|txt|class|cfg|ini|js)$',item.filename,re.I): continue
+                                  entries+=1
+                                  if item.file_size>256*1024*1024:
+                                      errors.append(f'skipped large archive entry {loc}!{item.filename}')
+                                      continue
+                                  inspect(z.read(item),loc+'!'+item.filename)
+                  except (OSError,ValueError,zipfile.BadZipFile,RuntimeError,NotImplementedError) as exc:
+                      errors.append(f'{loc}: {exc}')
+          with (out/'matches.tsv').open('w') as f:
+              print('path\tbytes\tsha256\tkey\tcount\toffsets',file=f)
+              for row in matches: print(*row,sep='\t',file=f)
+          (out/'coverage.txt').write_text(f'files scanned: {files}\narchive entries scanned: {entries}\nmatching rows: {len(matches)}\nerrors/skips: {len(errors)}\nAPEX filesystem payloads and separate partitions not recursively scanned.\n'+'\n'.join(errors)+'\n')
+          PY
+          sudo chown -R "$(id -u):$(id -g)" out
+          cat out/coverage.txt out/matches.tsv out/text-context.txt
+          (cd out && sha256sum *.txt *.tsv > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DeathUI9-OneOS-booster-origin
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
