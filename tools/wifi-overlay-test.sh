@@ -23,6 +23,9 @@ image_has_overlays() { [ -f "$IMAGE_OVERLAY" ]; }
 overlay_state() {
     cmd overlay list --user 0 2>/dev/null | awk -v pkg="$1" '$NF == pkg { print; exit }'
 }
+wifi_bool() {
+    cmd overlay lookup --user 0 "$TARGET" "$TARGET:bool/$1" 2>/dev/null
+}
 wifi_country() {
     result=$(cmd wifi get-country-code 2>/dev/null) || return 1
     case "$result" in
@@ -118,7 +121,7 @@ cmd_fallback() {
                 *) die "the band overlay is inactive; run status to check overlay precedence" ;;
             esac
             for resource in config_wifi5ghzSupport config_wifiSoftap5ghzSupported; do
-                resolved=$(cmd overlay lookup --user 0 "$TARGET" "$TARGET:bool/$resource" 2>/dev/null) ||
+                resolved=$(wifi_bool "$resource") ||
                     die "cannot resolve $resource; run status to check the active Wi-Fi resources"
                 [ "$resolved" = true ] || die "$resource is inactive; run status to check overlay precedence"
             done
@@ -127,12 +130,27 @@ cmd_fallback() {
             [ "$ch" != UNKNOWN ] || die "no recorded 5 GHz capability; capture status after Wi-Fi initializes"
             [ -z "$ch" ] || die "5 GHz SoftAP channels are already listed ($ch)"
             echo "Country $country; last recorded 5 GHz capability is empty."
+            migration=$(wifi_bool config_wificondMigrationEnabled) || die "cannot resolve the current migration setting"
+            previous=$(overlay_state "$FALLBACK")
+            case "$previous:$migration" in
+                "[x] $FALLBACK:false")
+                    echo "The fallback overlay is already active and resolves to wificond."
+                    return
+                    ;;
+                "[ ] $FALLBACK:true") ;;
+                *) die "unexpected migration setting or fallback state; run status to check overlay precedence" ;;
+            esac
             cmd overlay enable --user 0 "$FALLBACK" || die "could not enable $FALLBACK"
-            echo "Enabled $FALLBACK (wificond backend). Reboot, then run status and repeat the hotspot test. Undo: fallback off"
+            if [ "$(wifi_bool config_wificondMigrationEnabled)" != false ]; then
+                cmd overlay disable --user 0 "$FALLBACK" ||
+                    die "fallback did not change the migration setting and rollback failed; run fallback off"
+                die "fallback did not change the migration setting and was reverted; run status to check overlay precedence"
+            fi
+            echo "Enabled $FALLBACK. Reboot, then confirm the selected backend with status and test the hotspot. Undo: fallback off"
             ;;
         off)
             cmd overlay disable --user 0 "$FALLBACK" || die "could not disable $FALLBACK"
-            echo "Disabled $FALLBACK. Reboot to return to the default nl80211 backend."
+            echo "Disabled $FALLBACK. Reboot, then confirm the default nl80211 backend with status."
             ;;
         *) die "usage: fallback on [--force] | fallback off" ;;
     esac

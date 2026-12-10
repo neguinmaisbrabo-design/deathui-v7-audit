@@ -68,13 +68,27 @@ class DeviceHelpers(unittest.TestCase):
 
     def test_hotspot(self):
         band = 'com.deathui.a55.wifi.band.resources'
+        fallback = 'com.deathui.a55.wifi.wificond.fallback.resources'
         self.mock('getprop', 'echo "${WIFICOND:-running}"')
         self.mock('pm', 'echo package:/fixture/apk')
         self.mock('cmd', f'''case "$1:$2" in
   wifi:status) echo "${{WIFI:-Wifi is enabled}}" ;;
   wifi:get-country-code) echo "Wifi Country Code = $COUNTRY" ;;
-  overlay:list) printf '%s %s\\n' "${{OVERLAY:-[x]}}" '{band}' ;;
-  overlay:lookup) echo "${{LOOKUP:-true}}" ;;
+  overlay:list)
+      printf '%s %s\\n' "${{OVERLAY:-[x]}}" '{band}'
+      state='[ ]'
+      if test -f "$WRITES" && [ "$(tail -n 1 "$WRITES")" = enable ]; then state='[x]'; fi
+      printf '%s %s\\n' "$state" '{fallback}' ;;
+  overlay:lookup)
+      case "$6" in
+          *config_wificondMigrationEnabled)
+              if [ "${{BLOCK_MIGRATION:-0}}" = 0 ] && test -f "$WRITES" && [ "$(tail -n 1 "$WRITES")" = enable ]; then
+                  echo false
+              else
+                  echo true
+              fi ;;
+          *) echo "${{LOOKUP:-true}}" ;;
+      esac ;;
   overlay:enable|overlay:disable) echo "$2" >> "$WRITES" ;;
 esac''')
         self.mock('dumpsys', '''printf '%s\\n' 'CMD_UPDATE_AP_CAPABILITY SupportedChannelListIn5g=[36,40]'
@@ -97,8 +111,14 @@ esac''')
                     result = run('sh', script, 'fallback', 'on', *force, env=good | override)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertFalse((self.root / 'writes').exists())
-        self.assertEqual(run('sh', script, 'fallback', 'on', env=good).returncode, 0)
+        enabled = run('sh', script, 'fallback', 'on', env=good)
+        self.assertEqual(enabled.returncode, 0, enabled.stdout + enabled.stderr)
         self.assertEqual(run('sh', script, 'fallback', 'off', env=good | {'COUNTRY': ''}).returncode, 0)
+        self.assertEqual((self.root / 'writes').read_text(), 'enable\ndisable\n')
+        (self.root / 'writes').unlink()
+        blocked = run('sh', script, 'fallback', 'on', env=good | {'BLOCK_MIGRATION': '1'})
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn('was reverted', blocked.stderr)
         self.assertEqual((self.root / 'writes').read_text(), 'enable\ndisable\n')
 
     def test_a2dp(self):

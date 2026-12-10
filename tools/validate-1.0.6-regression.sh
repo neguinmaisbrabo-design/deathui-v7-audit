@@ -69,7 +69,7 @@ case "$phase" in
     capture media sh -c 'logcat -b main -b system -d -t 15000 | grep -Ei "LocalTM|MFHDR|ARC_HDR|SGPUOpenCL|MediaRecorder|StagefrightRecorder|MPEG4Writer|CameraService|Camera3Device|MediaCodec|cameraserver"'
     ;;
   smartcapture|editor)
-    capture neural sh -c 'logcat -b main -b system -d -t 15000 | grep -Ei "SmartCapture|ondemandscreenshotworker|GraphGen|NNCExport|prepareModel|NNAPI|PetDetector|photoretouching|TFLite|tensorflow"'
+    capture neural sh -c 'logcat -b main -b system -d -t 15000 | grep -Ei "SmartCapture|ondemandscreenshotworker|TinyVitMiniLm|epoch_5_expt_53_mix_minilm|TFLiteModelLoader|GraphGen|NNCExport|prepareModel|NNAPI|PetDetector|photoretouching|TFLite|tensorflow"'
     capture package sh -c 'dumpsys package com.samsung.android.app.smartcapture | grep -E "versionName=|versionCode=|codePath="; ls -ld /vendor/etc/petdetector /system/etc/petdetector'
     capture photoeditor-identity photoeditor_identity
     ;;
