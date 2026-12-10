@@ -3,17 +3,35 @@ on:
   workflow_dispatch:
   push:
     branches: [ccr-e5a8ae42-a2aq1u]
-    paths: [.github/workflows/deathui-9-1.0.6-camera-check.yml]
+    paths:
+      - .github/workflows/deathui-9-1.0.6-camera-check.yml
+      - tools/*1.0.6*.py
+      - tools/tests/test-1.0.6.py
+      - tools/test-byi4-a2dp-software.sh
+      - tools/wifi-overlay-test.sh
+      - tools/validate-1.0.6-regression.sh
 permissions:
   contents: read
 jobs:
   camera:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify camera repack and diagnostic guards on fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 4 https://deb.debian.org/debian/pool/main/e/erofs-utils/erofs-utils_1.8.6-1_amd64.deb -o "$RUNNER_TEMP/erofs.deb"
+          echo "81042b8c0c3eb63699aa7d0763dceedc675a747d9f5cfebf914b4160233f411e  $RUNNER_TEMP/erofs.deb" | sha256sum -c
+          dpkg-deb -x "$RUNNER_TEMP/erofs.deb" "$RUNNER_TEMP/erofs"
+          for file in tools/wifi-overlay-test.sh tools/test-byi4-a2dp-software.sh tools/validate-1.0.6-regression.sh; do
+            sh -n "$file"
+          done
+          python3 -m py_compile tools/{stage,build}-1.0.6-camera*.py tools/patch-byi4-{video-hdr,mfhdr,smartcapture-minilm,legacy-present-mode}.py
+          EROFS_BIN="$RUNNER_TEMP/erofs/usr/bin" python3 tools/tests/test-1.0.6.py
       - name: Reproduce 1.0.5 and validate the SDR candidate
         shell: bash
         run: |

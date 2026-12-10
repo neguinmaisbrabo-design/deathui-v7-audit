@@ -20,7 +20,20 @@ KEYS="bool/config_wifi5ghzSupport bool/config_wifiSoftap5ghzSupported bool/confi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 image_has_overlays() { [ -f "$IMAGE_OVERLAY" ]; }
-overlay_state() { cmd overlay list --user 0 2>/dev/null | grep -F " $1" | head -n 1; }
+overlay_state() {
+    cmd overlay list --user 0 2>/dev/null | awk -v pkg="$1" '$NF == pkg { print; exit }'
+}
+wifi_country() {
+    result=$(cmd wifi get-country-code 2>/dev/null) || return 1
+    case "$result" in
+        "Wifi Country Code = "[A-Z][A-Z])
+            code=${result##* }
+            case "$code" in XX|ZZ) return 1 ;; esac
+            printf '%s\n' "$code"
+            ;;
+        *) return 1 ;;
+    esac
+}
 [ "$(id -u)" = 0 ] || die "run with su"
 
 manager() {
@@ -79,13 +92,19 @@ cmd_remove() {
 soft_ap_5g_channels() {
     # A historical nonempty list does not prove current AP capability.
     # Prefer the last timestamped capability update; an empty list is meaningful.
-    line=$(dumpsys wifi 2>/dev/null | grep 'CMD_UPDATE_AP_CAPABILITY' | grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]' | tail -n 1)
+    capabilities=$(dumpsys wifi 2>/dev/null) || { echo UNKNOWN; return; }
+    line=$(printf '%s\n' "$capabilities" | grep 'CMD_UPDATE_AP_CAPABILITY' | tail -n 1 |
+        grep -oE 'SupportedChannelListIn5g=?\[[^]]*\]')
     [ -n "$line" ] || { echo UNKNOWN; return; }
     printf '%s\n' "$line" | sed 's/.*\[//; s/\]$//'
 }
 
 cmd_fallback() {
-    action=${1:-}; force=${2:-}
+    action=${1:-}
+    case "$action:${2:-}" in
+        on:|on:--force|off:) ;;
+        *) die "usage: fallback on [--force] | fallback off" ;;
+    esac
     image_has_overlays || die "this image has no built-in Wi-Fi overlays (use the modules instead)"
     pm path "$FALLBACK" >/dev/null 2>&1 || die "$FALLBACK is not installed in this image"
     case $action in
@@ -93,13 +112,21 @@ cmd_fallback() {
             # WifiInjector deliberately forces the new backend if wificond is absent.
             # Do not claim the RRO can select legacy mode on such a device.
             [ "$(getprop init.svc.wificond)" = running ] || die "legacy wificond is not running; do not force the backend overlay"
-            if [ "$force" != --force ]; then
-                case "$(overlay_state "$BAND")" in *"[x]"*) ;; *) die "the band overlay is not active; run status and send the results first (or use --force)";; esac
-                [ "$(cmd wifi status 2>/dev/null | grep -c 'Wifi is enabled')" -ge 1 ] || die "turn Wi-Fi on first, so the 5 GHz channel list can be checked (or use --force)"
-                ch=$(soft_ap_5g_channels)
-                [ "$ch" != UNKNOWN ] || die "no recorded capability update; capture status after Wi-Fi initializes"
-                [ -z "$ch" ] || die "5 GHz SoftAP channels are already listed ($ch); the fallback is not needed (use --force to test it anyway)"
-            fi
+            cmd wifi status 2>/dev/null | grep -qx 'Wifi is enabled' || die "enable Wi-Fi and let it initialize first"
+            case "$(overlay_state "$BAND")" in
+                "[x] $BAND") ;;
+                *) die "the band overlay is inactive; run status to check overlay precedence" ;;
+            esac
+            for resource in config_wifi5ghzSupport config_wifiSoftap5ghzSupported; do
+                resolved=$(cmd overlay lookup --user 0 "$TARGET" "$TARGET:bool/$resource" 2>/dev/null) ||
+                    die "cannot resolve $resource; run status to check the active Wi-Fi resources"
+                [ "$resolved" = true ] || die "$resource is inactive; run status to check overlay precedence"
+            done
+            country=$(wifi_country) || die "a known Wi-Fi country is required"
+            ch=$(soft_ap_5g_channels)
+            [ "$ch" != UNKNOWN ] || die "no recorded 5 GHz capability; capture status after Wi-Fi initializes"
+            [ -z "$ch" ] || die "5 GHz SoftAP channels are already listed ($ch)"
+            echo "Country $country; last recorded 5 GHz capability is empty."
             cmd overlay enable --user 0 "$FALLBACK" || die "could not enable $FALLBACK"
             echo "Enabled $FALLBACK (wificond backend). Reboot, then run status and repeat the hotspot test. Undo: fallback off"
             ;;
@@ -166,6 +193,19 @@ cmd_status() {
     logcat -d -b main -b system -v threadtime 2>&1 | grep -Ei 'OverlayManager|OverlayConfig|OverlayScanner|idmap2|Idmap|PackageManager.*(overlay|DeathUIWifi|deathui)|deathui\.a55|failed to find target package' | tail -n 400 > "$out/overlay-errors.txt"
 
     logcat -d -b main -b system -v threadtime 2>&1 | grep -Ei 'useWificond:|Force enabling wificond migration|Wiphy index not recorded|Could not get wiphy info|WifiChipAidlImpl.*getUsableChannels|Filtered channel list for band' | tail -n 250 > "$out/channel-backend.txt"
+    {
+        echo '== Wi-Fi HAL and hostapd services'
+        service list | grep -Ei 'android[.]hardware[.]wifi|hostapd|wificond'
+        getprop init.svc.hostapd
+        if command -v iw >/dev/null 2>&1; then
+            echo '== wiphy and regulatory state'
+            iw reg get
+            iw phy
+        fi
+        echo '== channel selection and AP startup messages'
+        logcat -d -b main -b system -v threadtime 2>&1 |
+            grep -Ei 'getUsableChannels|WifiVendorHal|SoftApManager|wiphy|hostapd' | tail -n 250
+    } > "$out/channel-boundaries.txt" 2>&1
     echo "Results: $out"
     if image_has_overlays; then
         echo "Wi-Fi overlays are built into this system image (band static; wificond fallback off unless enabled)."

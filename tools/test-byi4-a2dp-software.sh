@@ -10,31 +10,76 @@ case "$(getprop ro.vendor.build.fingerprint)" in
   *) echo 'Not the expected BYI4 A55 vendor'; exit 1 ;;
 esac
 [ "$(getprop ro.hdeath.rom.version)" != "" ] || { echo 'Not identified as DeathUI'; exit 1; }
-case "${1:-status}" in
+usage() { echo 'Usage: status|capture|software [--allow-false-restore]|restore [--allow-false-restore]'; exit 2; }
+fail() { echo "$*" >&2; exit 1; }
+
+action=${1:-status}
+opt_in=${2:-}
+[ "$#" -le 2 ] || usage
+case "$action:$opt_in" in
+  status:|capture:|software:|restore:|software:--allow-false-restore|restore:--allow-false-restore) ;;
+  *) usage ;;
+esac
+
+property_baseline() {
+    props=$(getprop) || return 1
+    printf '%s\n' "$props" | awk -v key="[$prop]: [" '
+      index($0, key) == 1 { found = 1; print substr($0, length(key) + 1, length($0) - length(key) - 1) }
+      END { if (!found) print "absent" }
+    '
+}
+
+lock_test() {
+    (umask 077; mkdir "$state.lock") || fail 'Another A2DP test operation holds the lock'
+    trap 'rmdir "$state.lock"' 0
+    trap 'exit 1' HUP INT TERM
+}
+
+require_false_restore_consent() {
+    [ "$opt_in" = --allow-false-restore ] ||
+        fail 'The baseline property is absent. Pass --allow-false-restore to allow rollback to an explicit false value.'
+}
+
+case "$action" in
   status)
     for p in "$prop" ro.bluetooth.a2dp_offload.supported persist.bluetooth.samsung.a2dp_offload.cap persist.bluetooth.leaudio_offload.disabled sys.perf.fbooster sys.perf.tbooster sys.perf.viboost; do
       printf '%s=%s\n' "$p" "$(getprop "$p")"
     done
     ;;
   software)
-    [ ! -e "$state" ] || { echo 'Previous test active; restore first'; exit 1; }
-    old=$(getprop "$prop")
-    case "$old" in ''|true|false|1|0) ;; *) echo 'Unexpected property value'; exit 1;; esac
+    lock_test
+    [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'Previous test active; restore first'
+    old=$(property_baseline) || fail 'Cannot read the original property'
+    case "$old" in
+      absent) require_false_restore_consent ;;
+      true|false|1|0) ;;
+      *) fail 'Unexpected property value' ;;
+    esac
     (umask 077; set -C; printf '%s\n' "$old" > "$state")
-    setprop "$prop" true
-    [ "$(getprop "$prop")" = true ] || { echo 'Property rejected; backup retained'; exit 1; }
-    echo 'A2DP software-path request saved. Reboot manually, reconnect same headset and test local music. Do not change other variables.'
+    setprop "$prop" true && [ "$(getprop "$prop")" = true ] || fail 'Property rejected; backup retained'
+    echo 'A2DP software-path request saved. Reboot manually, reconnect the same headset and test local music.'
     ;;
   restore)
-    [ -f "$state" ] && [ ! -L "$state" ] || { echo 'No original property backup'; exit 1; }
-    IFS= read -r old < "$state"
-    case "$old" in ''|true|false|1|0) ;; *) echo 'Invalid backup'; exit 1;; esac
-    if [ -z "$old" ]; then
-      old=false
-      echo 'Original property absent: restoring its false default, not removing the property.'
-    fi
-    setprop "$prop" "$old"
-    [ "$(getprop "$prop")" = "$old" ] || { echo 'Restore rejected; backup retained'; exit 1; }
+    lock_test
+    [ -f "$state" ] && [ ! -L "$state" ] || fail 'No original property backup'
+    IFS= read -r old < "$state" || fail 'Invalid backup'
+    case "$old" in
+      absent|'')
+        # Earlier versions recorded an absent baseline as a blank line.
+        require_false_restore_consent
+        current=$(property_baseline) || fail 'Cannot read the current property; backup retained'
+        if [ "$current" = absent ]; then
+            rm "$state"
+            echo 'The property is already absent. Backup removed.'
+            exit 0
+        fi
+        old=false
+        echo 'Restoring the default behavior with an explicit false property.'
+        ;;
+      true|false|1|0) ;;
+      *) fail 'Invalid backup' ;;
+    esac
+    setprop "$prop" "$old" && [ "$(getprop "$prop")" = "$old" ] || fail 'Restore rejected; backup retained'
     rm "$state"
     echo 'Original behavior restored. Reboot manually.'
     ;;
@@ -44,5 +89,4 @@ case "${1:-status}" in
     dumpsys media.audio_policy 2>&1 | grep -Ei 'a2dp|bluetooth|active|offload|audio patch' || true
     logcat -b main -b system -d -t 10000 | grep -Ei 'A2DP.*(offload|session|start|error)|BluetoothAudio.*(session|start|error)|route.*not ready|stream.*not started' || true
     ;;
-  *) echo 'Usage: status|software|capture|restore'; exit 2 ;;
 esac
