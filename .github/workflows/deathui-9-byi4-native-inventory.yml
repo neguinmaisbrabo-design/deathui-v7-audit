@@ -1,0 +1,90 @@
+name: BYI4 native component inventory
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-byi4-native-inventory.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve verified stock vendor image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p audit "$RUNNER_TEMP/vendor-root"
+          curl -fL --retry 3 --retry-all-errors --max-time 600 -o "$RUNNER_TEMP/vendor.img" \
+            https://github.com/DeathThoughts/deathui-v7-audit/releases/download/BYI4-OTA/A556E-BYI4-vendor.img
+          echo "77808534a62c6a8cf743569bbc3b1bca697c0124c3264d8f7bee82246c16a96d  $RUNNER_TEMP/vendor.img" | sha256sum -c
+          file "$RUNNER_TEMP/vendor.img" | tee audit/image-format.txt
+          if [ "$(od -An -tx4 -N4 "$RUNNER_TEMP/vendor.img" | tr -d ' \n')" = ed26ff3a ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y android-sdk-libsparse-utils
+            simg2img "$RUNNER_TEMP/vendor.img" "$RUNNER_TEMP/vendor.raw"
+          else
+            mv "$RUNNER_TEMP/vendor.img" "$RUNNER_TEMP/vendor.raw"
+          fi
+          file "$RUNNER_TEMP/vendor.raw" | tee -a audit/image-format.txt
+      - name: Inventory camera, GPU, Bluetooth and NPU interfaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vendor-root"
+          img="$RUNNER_TEMP/vendor.raw"
+          fs=$(blkid -p -s TYPE -o value "$img")
+          case "$fs" in
+            ext4) sudo mount -t ext4 -o loop,ro,noload,nosuid,nodev,noexec "$img" "$root" ;;
+            erofs) sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$img" "$root" ;;
+            *) echo "Unsupported image format: $fs"; exit 1 ;;
+          esac
+          trap 'sudo umount "$root"' EXIT
+          sudo find "$root" -type f -printf '/%P\n' | LC_ALL=C sort > audit/vendor-file-index.txt
+          sudo find "$root" -type f -print0 | sudo python3 -c '
+          import hashlib, os, pathlib, re, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          files = sorted(pathlib.Path(os.fsdecode(x)) for x in sys.stdin.buffer.read().split(b"\0") if x)
+          names = re.compile(r"mfhdr|aebhdr|hybrid.?hdr|dynamic.range|low.light.hdr|local.?tm|opencl|sgpu|bluetooth.*audio|audio.*bluetooth|neuralnetworks|libnpu|enn_|libenn|libvdis|libppvdis|libsrib", re.I)
+          string_pattern = re.compile(r"mfhdr|local.?tm|clBuildProgram|clCompileProgram|pointer.tag|ISehBluetoothAudio|ISehNeural|neuralnetworks", re.I)
+          out = pathlib.Path("audit")
+          with (out/"components.tsv").open("w") as index, (out/"elf-dependencies.txt").open("w") as dyn, (out/"elf-symbols.txt").open("w") as sym, (out/"relevant-strings.txt").open("w") as strings:
+              print("path\tbytes\tsha256", file=index)
+              for p in files:
+                  if not names.search(p.name):
+                      continue
+                  rel = "/" + str(p.relative_to(root))
+                  with p.open("rb") as f:
+                      magic = f.read(4)
+                      f.seek(0)
+                      digest = hashlib.file_digest(f, "sha256").hexdigest()
+                  print(rel, p.stat().st_size, digest, sep="\t", file=index)
+                  if magic != b"\x7fELF":
+                      continue
+                  print("\n### " + rel, file=dyn)
+                  subprocess.run(["readelf", "-h", "-d", str(p)], stdout=dyn, check=True)
+                  print("\n### " + rel, file=sym)
+                  subprocess.run(["readelf", "--dyn-syms", "--wide", str(p)], stdout=sym, check=True)
+                  print("\n### " + rel, file=strings)
+                  with subprocess.Popen(["strings", "-a", "-n", "6", str(p)], stdout=subprocess.PIPE, text=True, errors="replace") as proc:
+                      for line in proc.stdout:
+                          if string_pattern.search(line):
+                              strings.write(line)
+                      if proc.wait() != 0:
+                          raise RuntimeError("strings failed: " + rel)
+          ' "$root"
+          sudo chown -R "$(id -u):$(id -g)" audit
+          for dir in etc/vintf etc/init; do
+            if [ -d "$root/$dir" ]; then
+              sudo grep -rInE 'bluetooth.audio|neuralnetworks|samsung.hardware.*npu|camera.provider|opencl' "$root/$dir" || test "$?" = 1
+            fi
+          done > audit/interface-declarations.txt
+          cat audit/components.tsv
+          (cd audit && sha256sum *.txt *.tsv > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BYI4-native-component-inventory
+          path: audit/
+          if-no-files-found: error
+          retention-days: 7
