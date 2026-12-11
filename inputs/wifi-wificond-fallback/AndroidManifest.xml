@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Image fallback: selects the wificond backend in the donor Wi-Fi service. Non-static, so it ships disabled and is enabled only on request (wifi-overlay-test.sh fallback on). Own package, new path: replaces no Samsung overlay. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.deathui.a55.wifi.wificond.fallback.resources"
+    android:versionCode="1"
+    android:versionName="1.0-byi4-wificond-fallback">
+    <application android:hasCode="false" android:extractNativeLibs="false"/>
+    <overlay android:targetPackage="com.android.wifi.resources"
+        android:targetName="WifiCustomization"/>
+</manifest>

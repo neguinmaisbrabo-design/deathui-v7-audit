@@ -1,0 +1,60 @@
+name: DeathUI 9 Wi-Fi overlay test components
+# Builds only the separate overlay test modules (a few KB). It never builds or repacks a system image.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u, deathui-9-a55-followup]
+    paths:
+      - .github/workflows/deathui-9-wifi-overlays.yml
+      - inputs/wifi-band-a55/**
+      - inputs/wifi-wificond-only/**
+      - inputs/wifi-wificond-fallback/**
+      - inputs/wifi-overlayable/**
+      - tools/build-wifi-overlays.sh
+      - tools/wifi-overlay-module/**
+      - tools/wifi-overlay-test.sh
+permissions:
+  actions: read
+  contents: read
+jobs:
+  overlays:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Optional cross-check source; the job also passes against the committed list once it expires.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47477204247
+          name: DeathUI9-component-diagnostics
+          path: components
+      - name: Extract the donor ServiceWifiResources.apk when available
+        shell: bash
+        run: |
+          capex=components/system/apex/com.android.wifi.capex
+          if [[ ! -f $capex ]]; then
+            echo "Component artifact unavailable; using the committed overlayable list only."
+            exit 0
+          fi
+          echo '379d3dceafcb72014e175c9df47563d352abe22abefdd2dc54e845e3da03dc23  '"$capex" | sha256sum -c
+          work=$(mktemp -d)
+          unzip -q "$capex" original_apex -d "$work"
+          unzip -q "$work/original_apex" apex_payload.img -d "$work"
+          debugfs -R 'dump /priv-app/ServiceWifiResources@CP2A.260605.016/ServiceWifiResources.apk ServiceWifiResources.apk' "$work/apex_payload.img"
+          echo '9cf5557a6054073f7a1f63a3e592fe4b4dc1f20da2f62311688c24328dbb4373  ServiceWifiResources.apk' | sha256sum -c
+      - name: Build and validate overlays and modules
+        shell: bash
+        run: |
+          args=()
+          [[ -f ServiceWifiResources.apk ]] && args=(--overlayable-apk ServiceWifiResources.apk)
+          tools/build-wifi-overlays.sh output "${args[@]}"
+          for v in band wificond band-wificond; do echo "== $v"; cat "output/deathui-wifi-overlay-$v.files.txt"; done
+          printf 'Source commit: %s\n' "$GITHUB_SHA" > output/BUILD-INFO.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DeathUI9-A55-wifi-overlay-test
+          path: output/
+          if-no-files-found: error
+          retention-days: 30

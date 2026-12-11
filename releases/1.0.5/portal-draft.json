@@ -1,0 +1,30 @@
+[
+  {
+    "device": "a55x",
+    "type": "incremental",
+    "channel": "dev",
+    "version": "1.0.5",
+    "build_id": "deathui-1.0.5",
+    "filename": "DeathUI9-1.0.4-to-1.0.5-UNSIGNED.zip",
+    "size": 12739,
+    "sha256": "976a55cafac8ed27b28c3d1702637f95c93593a31fa26975e05a860de2d6e27e",
+    "base_sha256": "be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262",
+    "target_sha256": "f35c48bde7b20bde8a80dff6a19476aeb87e2639458494fc6d6b3660adec0a64",
+    "status": "UNSIGNED_OFFLINE_TEST_ONLY",
+    "url": null
+  },
+  {
+    "device": "a55x",
+    "type": "incremental",
+    "channel": "dev",
+    "version": "1.0.5",
+    "build_id": "deathui-1.0.5",
+    "filename": "DeathUI9-claude-93fd5500-to-1.0.5-UNSIGNED.zip",
+    "size": 23562462,
+    "sha256": "8c72ae526a8fec7aea7b0c478d955ce686b5cd0ff71339a76a7f90885496fe6b",
+    "base_sha256": "93fd5500fbfa7d1ea88f8d8d5e265df7510cc80810c1da994eafd4d5f4a732f2",
+    "target_sha256": "f35c48bde7b20bde8a80dff6a19476aeb87e2639458494fc6d6b3660adec0a64",
+    "status": "UNSIGNED_OFFLINE_TEST_ONLY",
+    "url": null
+  }
+]

@@ -8,6 +8,9 @@ import runpy
 import subprocess
 import tarfile
 import tempfile
+import copy
+import io
+import re
 import xml.etree.ElementTree as ET
 
 CAMERA = "/system/cameradata/camera-feature.xml"
@@ -45,6 +48,61 @@ def add_stock_srib(source, directory):
         if original[16:20] != b"\x03\x00\xb7\x00" or stock[16:20] != original[16:20]:
             raise ValueError(f"unexpected ELF architecture or type: {name}")
         source.file_overrides[path] = stock
+
+
+SYSTEM_EXT_OVERLAY = "/system/system_ext/overlay"
+SYSTEM_EXT_OVERLAY_REFERENCE = SYSTEM_EXT_OVERLAY + "/smartfaceservice_overlay.apk"
+SYSTEM_EXT_OVERLAY_APKS = ("DeathUIWifiBandA55", "DeathUIWifiWificondFallbackA55")
+
+
+def nid_of(image, path):
+    match = re.search(rb"NID:\s*(\d+)", image.read("--path=" + path))
+    if not match:
+        raise ValueError(f"image path does not exist: {path}")
+    return int(match[1])
+
+
+def exists(image, path):
+    try:
+        nid_of(image, path)
+        return True
+    except (subprocess.CalledProcessError, ValueError):
+        return False
+
+
+def system_ext_overlay_entries(source, directory):
+    """New files under /system/system_ext/overlay, with the stock overlay metadata."""
+    dir_info, dir_mode, _ = source.attributes(nid_of(source, SYSTEM_EXT_OVERLAY), "")
+    file_info, file_mode, _ = source.attributes(nid_of(source, SYSTEM_EXT_OVERLAY_REFERENCE), "")
+    if not (dir_mode & 0o170000 == 0o040000 and file_mode & 0o170000 == 0o100000):
+        raise ValueError("unexpected stock system_ext overlay layout")
+    entries = {}
+    for name in SYSTEM_EXT_OVERLAY_APKS:
+        apk = (directory / f"{name}.apk").read_bytes()
+        if apk[:4] != b"PK\x03\x04":
+            raise ValueError(f"not an APK: {name}")
+        folder = f"{SYSTEM_EXT_OVERLAY}/{name}"
+        path = f"{folder}/{name}.apk"
+        for candidate in (folder, path):
+            if exists(source, candidate):
+                raise ValueError(f"refusing to replace existing {candidate}")
+        entries[folder] = (dir_info, None)
+        entries[path] = (file_info, apk)
+    return entries
+
+
+def emit_new_entries(tar, entries):
+    for path, (template, data) in entries.items():
+        info = copy.copy(template)
+        info.pax_headers = dict(template.pax_headers)
+        info.name = "." + path
+        if data is None:
+            info.type = tarfile.DIRTYPE
+            tar.addfile(info)
+        else:
+            info.type = tarfile.REGTYPE
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
 
 
 def declare_vndk34(xml):
@@ -102,8 +160,12 @@ def main():
                         help="Enable the experimental V7 front and rear UHD60 profiles")
     parser.add_argument("--a55-camera-config", type=Path,
                         help="Use the verified stock A55 XML that restores macro")
+    parser.add_argument("--a55-camera-extras", action="store_true",
+                        help="Experimental HDR, post-processing and Pro extras on the A55 camera XML")
     parser.add_argument("--experimental-stock-srib", type=Path,
                         help="Directory with the three pinned BYI4 native camera libraries")
+    parser.add_argument("--system-ext-overlays", type=Path,
+                        help="Directory with DeathUIWifiBandA55.apk and DeathUIWifiWificondFallbackA55.apk")
     parser.add_argument("--a55-branding", action="store_true",
                         help="Use the A55 public name in Samsung settings")
     args = parser.parse_args()
@@ -129,7 +191,8 @@ def main():
         raise ValueError("unexpected camera XML in the stability image")
     source.file_overrides[CAMERA] = patch_config(
         camera_xml, stock_recording=args.stock_recording, v7_uhd60=args.v7_uhd60,
-        a55_config=args.a55_camera_config.read_bytes() if args.a55_camera_config else None)
+        a55_config=args.a55_camera_config.read_bytes() if args.a55_camera_config else None,
+        a55_extras=args.a55_camera_extras)
     if args.declare_byi4_vndk:
         verify_byi4_vndk(source)
         manifest = source.read("--cat", f"--path={FRAMEWORK_MANIFEST}")
@@ -143,6 +206,7 @@ def main():
             source.read("--cat", f"--path={FLOATING_FEATURES}"))
     if args.experimental_stock_srib:
         add_stock_srib(source, args.experimental_stock_srib)
+    added = system_ext_overlay_entries(source, args.system_ext_overlays) if args.system_ext_overlays else {}
     preserved = tuple(path for path in PRESERVE if path not in source.file_overrides)
     if args.stock_byi4_sdhms:
         preserved += (SDHMS,)
@@ -154,6 +218,7 @@ def main():
         ) as mkfs:
             with tarfile.open(fileobj=mkfs.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tar:
                 source.emit(tar, source.root(), ".")
+                emit_new_entries(tar, added)
             mkfs.stdin.close()
             if mkfs.wait():
                 raise RuntimeError("EROFS rebuild failed")
@@ -172,6 +237,15 @@ def main():
         for path in (*source.file_overrides, *preserved):
             if metadata(result, path) != metadata(source, path):
                 raise ValueError(f"file metadata changed: {path}")
+        for path, (template, data) in added.items():
+            info, mode, _ = result.attributes(nid_of(result, path), path)
+            got = (info.uid, info.gid, info.mode, info.pax_headers)
+            want = (template.uid, template.gid, template.mode, template.pax_headers)
+            if got != want:
+                raise ValueError(f"added path metadata differs: {path} {got} != {want}")
+            if data is not None and result.read("--cat", f"--path={path}") != data:
+                raise ValueError(f"added file differs after repack: {path}")
+            print(f"Added {path} ({oct(info.mode)} {info.uid}:{info.gid} {info.pax_headers})")
         subprocess.run([args.tools / "fsck.erofs", "--extract", partial], check=True)
         print(f"Verified EROFS system image: {size} of {SYSTEM_CAPACITY} BYI4 stock bytes")
         partial.rename(args.output)

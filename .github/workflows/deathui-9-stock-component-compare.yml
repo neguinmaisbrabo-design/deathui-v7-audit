@@ -1,0 +1,124 @@
+name: DeathUI 9 donor vs BYI4 component audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-stock-component-compare.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve pinned 1.0.4 reference system (same native files as 1.0.5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          curl -fL --retry 3 --retry-all-errors --max-time 60 -sS -o parts.sha256 "$base/SHA256SUMS"
+          python3 - "$archive" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path('parts.sha256').read_text().splitlines()
+          expected = {sys.argv[1]+'.part'+f'{i:02}' for i in range(1,5)}
+          found = {}
+          for line in lines:
+              m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+              if not m or m[2] in found:
+                  raise SystemExit('Invalid or duplicate checksum line: '+line)
+              found[m[2]] = m[1]
+          if set(found) != expected:
+              raise SystemExit('Unexpected release manifest entries: '+repr(set(found)))
+          print('All four release checksum entries validated before download.')
+          PY
+          test ! -e "$archive"
+          for i in 01 02 03 04; do
+            part="$archive.part$i"
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part" && sha256sum --ignore-missing -c parts.sha256; then
+                verified=true
+                break
+              fi
+              if [ -f "$part" ]; then sha256sum "$part"; stat -c '%s bytes' "$part"; fi
+            done
+            test "$verified" = true
+            cat "$part" >> "$archive"
+            rm "$part"
+          done
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c -
+          unzip -p "$archive" system.img > system.img
+          echo 'be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262  system.img' | sha256sum -c -
+          rm "$archive"
+      - name: Compare files and inspect real floating feature XML
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rom-root"
+          mkdir -p "$root" out
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$RUNNER_TEMP/system.img" "$root"
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import hashlib, pathlib, re, runpy, sys, zipfile, xml.etree.ElementTree as ET
+          root=pathlib.Path(sys.argv[1])
+          out=pathlib.Path('out')
+          stock={
+            'SmartCapture.apk':'e605a444be5c929550cbcb03686e4009aac2b4615616fec86d50c00ec8dd54f6',
+            'PhotoEditor_Full.apk':'816a1d51ec4a82fc0764d066bd3afa47eb419c51e805dd29c3ae344e6c1cc421',
+            'com.android.btservices.apex':'ec16852613aa16b5f617e1263c514bb6bb0854f83a885456bc61aa06fa9f22dc',
+            'libLocalTM_pcc.camera.samsung.so':'293569dc0ae0885d855b3ee69b17b5eae606c29d0a9abe8b838e4e32b4b62c54',
+            'pcc_tunefile_map.txt':'f7962d15b5335cc23102392dd7687c7d713010fb27355756bc94447620fa61ec',
+            'libarcsoft_photoeditor.arcsoft.so':'d2d55f2f437d38b623a032ff4ccf9d61516203f4b9ef2c72473228e21f937b2e',
+            'libhigh_dynamic_range.arcsoft.so':'1633f03383dcc7c66961eb1da563258fb41a0a2fd819dc8a7fb08c84469786c0',
+          }
+          wanted=re.compile(r'SmartCapture|SamsungCapture|PhotoEditor|PhotoRetouch|SamsungCamera|com\.android\.bt(?:services)?|libLocalTM|libhigh_dynamic_range|libarcsoft_photoeditor|pcc_',re.I)
+          fix=runpy.run_path('tools/patch-byi4-mfhdr.py')
+          def digest(p):
+              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          camera=[]
+          with (out/'donor-components.tsv').open('w') as report,(out/'apk-models.tsv').open('w') as models:
+              print('path\tbytes\tsha256\tstock_comparison',file=report)
+              print('apk\tentry\tbytes\tsha256',file=models)
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file() or not wanted.search(p.name): continue
+                  h=digest(p)
+                  state=('identical' if h==stock[p.name] else 'different') if p.name in stock else 'not compared'
+                  print(str(p.relative_to(root)),p.stat().st_size,h,state,sep='\t',file=report)
+                  if p.name=='SamsungCamera.apk': camera.append((p,h))
+                  if p.suffix=='.apk' and re.search('capture|editor|retouch',p.name,re.I):
+                      with zipfile.ZipFile(p) as z:
+                          for i in z.infolist():
+                              if i.filename.endswith(('.tflite','.nnc','.so')) and not i.is_dir():
+                                  print(p.name,i.filename,i.file_size,hashlib.sha256(z.read(i)).hexdigest(),sep='\t',file=models)
+          with (out/'mfhdr-check.txt').open('w') as result:
+              try:
+                  assert len(camera)==1 and camera[0][1]==fix['APK_SHA'],'Unexpected donor camera identity'
+                  with zipfile.ZipFile(camera[0][0]) as z:
+                      assert hashlib.sha256(z.read('lib/arm64-v8a/libmpbase.so')).hexdigest()==fix['MP_SHA']
+                  configs=[p for p in (root/'system/etc/floating_feature.xml',root/'etc/floating_feature.xml') if p.is_file()]
+                  assert len(configs)==1,'Unexpected config layout'
+                  data=configs[0].read_bytes()
+                  patched=fix['patch'](data)
+                  assert fix['patch'](patched)==patched
+                  (out/'floating_feature.original.xml').write_bytes(data)
+                  (out/'floating_feature.mfhdr-candidate.xml').write_bytes(patched)
+                  print('Full XML patch and exact camera identity verified. Library not installed.',file=result)
+              except (AssertionError,ValueError,KeyError,ET.ParseError) as e:
+                  print('MFHDR candidate blocked: '+str(e),file=result)
+          PY
+          sudo chown -R "$(id -u):$(id -g)" out
+          cat out/mfhdr-check.txt out/donor-components.tsv
+          grep -E 'tflite|libSPenTFLite|libtensorflowlite' out/apk-models.tsv || true
+          (cd out && sha256sum *.tsv *.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-stock-component-comparison
+          path: out/
+          if-no-files-found: error
+          retention-days: 7

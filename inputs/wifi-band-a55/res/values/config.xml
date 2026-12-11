@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Donor default is false. SoftAP 5 GHz needs this and config_wifiSoftap5ghzSupported (donor default true). -->
+    <bool name="config_wifi5ghzSupport">true</bool>
+</resources>

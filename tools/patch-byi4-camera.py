@@ -138,7 +138,13 @@ def a55_camera_config(stock_xml, uhd60_xml=None):
         raise ValueError("unexpected stock A55 camera XML")
     if uhd60_xml is None:
         return stock_xml
+    return add_uhd60_rows(stock_xml, uhd60_xml)
 
+
+def add_uhd60_rows(stock_xml, uhd60_xml):
+    """Insert the BACK and FRONT UHD60 rows of uhd60_xml after the UHD30 rows of stock_xml.
+
+    Only these two rows are added; every existing entry must stay byte-for-byte identical."""
     original = ET.fromstring(stock_xml)
     expected = ET.fromstring(stock_xml)
     profile_source = ET.fromstring(uhd60_xml)
@@ -167,7 +173,115 @@ def a55_camera_config(stock_xml, uhd60_xml=None):
     return result
 
 
-def patch_config(xml, *, stock_recording=False, v7_uhd60=False, a55_config=None):
+# Experimental camera extras for the A55 configuration. Every key comes from two A55 camera mods
+# (not from the S26 FE donor):
+# mikhailfur/A55_cameratweaks (One UI 7, camera-feature.xml SHA-256 5937e1c9...) and the XDA
+# "4k 60FPS Camera Mod + VIDEO HDR/10 v2.1" by PhillipVilla (camera-feature_v2.1.xml ede8d887...).
+# CAMERA_SUPPORT_PICTURE_FORMAT stays false: the One UI 7 mod reports bugs or bootloops with it.
+EXTRA_GLOBALS = {
+    # HDR video
+    "SUPPORT_VIDEO_HDR": "true",
+    "SUPPORT_HDR10_PLUS_RECORDING": "true",
+    # Post-processing switches as set by the A55 XDA v2.1 mod. The processing data itself is the
+    # stock A55 set already shipped in 1.0.4 (portrait_data, saiv/localtm, singletake, aremoji).
+    "SUPPORT_POST_PICTURE_PROCESSING": "true",
+    "SUPPORT_POST_PROCESSING_MOTION_PHOTO": "true",
+    "SUPPORT_POST_PROCESSING_MAX_NIGHT_SHOT": "true",
+    "SUPPORT_FORCED_SHOT_INTERVAL_FOR_BACK_HIGH_RESOLUTION": "true",
+    "SUPPORT_DETAIL_ENHANCER_BUTTON": "true",
+    "SUPPORT_VIDEO_HIGH_BITRATE": "true",
+    "SUPPORT_HISTOGRAM": "true",
+    # Capture and Pro features
+    "SUPPORT_OBJECT_TRACKING_AF": "true",
+    "SUPPORT_MULTI_AF": "true",
+    "SUPPORT_LIVE_BLUR": "true",
+    "SUPPORT_SUPER_SLOW_MOTION_AUTO_DETECTION": "true",
+    "MAX_BURST_CAPTURE_COUNT": "100",
+}
+EXTRA_KEEP = {"CAMERA_SUPPORT_PICTURE_FORMAT": "false"}
+RECORDING_ROW = re.compile(r"(BACK|FRONT)_CAMCORDER_RESOLUTION_FEATURE_MAP_(\d+)X(\d+)(?:_(\d+)FPS)?")
+# HDR per profile as in the XDA v2.1 file: HDR on every recording profile, HDR10 on the 30 fps
+# profiles; 60 fps profiles keep HDR10 off. 1920x1440 stays disabled as in stock.
+NO_HDR10 = {"1920X1440"}
+
+
+def a55_camera_extras(xml):
+    root = ET.fromstring(xml)
+    expected = ET.fromstring(xml)
+    names = [n.get("name") for n in root.iter("local")]
+    for key in (*EXTRA_GLOBALS, *EXTRA_KEEP):
+        if names.count(key) > 1:
+            raise ValueError(f"duplicate camera feature: {key}")
+    for key, value in EXTRA_KEEP.items():
+        node = root.find(f"./local[@name='{key}']")
+        if node is None or node.get("value") != value:
+            raise ValueError(f"{key} must stay {value}")
+
+    def set_attr(name, attribute, value):
+        nonlocal xml
+        row = re.compile(rb'<local\s+name="' + re.escape(name.encode()) + rb'"[^>]*?/>')
+        found = row.findall(xml)
+        if len(found) != 1:
+            raise ValueError(f"expected one camera entry: {name}")
+        old = found[0]
+        new, count = re.subn(rb'(\s' + attribute.encode() + rb'=")[^"]*(")',
+                             lambda m: m[1] + value.encode() + m[2], old)
+        if count == 0:
+            new = old[:-2].rstrip() + f' {attribute}="{value}"'.encode() + b"/>"
+        elif count != 1:
+            raise ValueError(f"duplicate {attribute} in {name}")
+        xml = xml.replace(old, new, 1)
+
+    additions = []
+    for key, value in EXTRA_GLOBALS.items():
+        node = expected.find(f"./local[@name='{key}']")
+        if node is None:
+            node = ET.SubElement(expected, "local", {"name": key, "value": value})
+            additions.append(key)
+        else:
+            node.set("value", value)
+            set_attr(key, "value", value)
+    for node in expected.iter("local"):
+        match = RECORDING_ROW.fullmatch(node.get("name", ""))
+        if not match or node.get("value") != "true":
+            continue
+        size = f"{match[2]}X{match[3]}"
+        fps = int(match[4] or 30)
+        node.set("hdr", "true")
+        set_attr(node.get("name"), "hdr", "true")
+        if fps <= 30 and size not in NO_HDR10:
+            node.set("hdr10", "true")
+            set_attr(node.get("name"), "hdr10", "true")
+    if additions:
+        block = b"    <!-- DeathUI A55 camera extras (experimental) -->\n" + b"".join(
+            f'    <local name="{key}" value="{EXTRA_GLOBALS[key]}"/>\n'.encode() for key in additions)
+        end = xml.rfind(b"</resources>")
+        if end == -1:
+            raise ValueError("missing </resources>")
+        xml = xml[:end] + block + xml[end:]
+    if [(n.tag, n.attrib) for n in ET.fromstring(xml)] != [(n.tag, n.attrib) for n in expected]:
+        raise ValueError("camera extras verification failed")
+    return xml
+
+
+def patch_image_config(xml, uhd60_xml):
+    """Patch the camera XML already inside an image: add the UHD60 rows when missing, then the
+    A55 extras. The existing file is edited in place, not replaced."""
+    names = [n.get("name") for n in ET.fromstring(xml).iter("local")]
+    have = [f"{f}_CAMCORDER_RESOLUTION_FEATURE_MAP_3840X2160_60FPS" in names for f in ("BACK", "FRONT")]
+    if all(have):
+        raise ValueError("camera XML already has UHD60 rows; refusing to patch twice")
+    if any(have):
+        raise ValueError("camera XML has only one UHD60 row; inspect it by hand")
+    return a55_camera_extras(add_uhd60_rows(xml, uhd60_xml))
+
+
+def patch_config(xml, *, stock_recording=False, v7_uhd60=False, a55_config=None, a55_extras=False):
+    if a55_extras and (a55_config is None or not v7_uhd60):
+        raise ValueError("camera extras require the A55 configuration with UHD60")
+    if a55_extras:
+        return a55_camera_extras(patch_config(xml, stock_recording=stock_recording,
+                                              v7_uhd60=v7_uhd60, a55_config=a55_config))
     if v7_uhd60 and not stock_recording:
         raise ValueError("V7 UHD60 requires the A55 recording profile")
     if a55_config is not None and not stock_recording:
@@ -205,10 +319,12 @@ def main():
     parser.add_argument("--stock-recording", action="store_true")
     parser.add_argument("--v7-uhd60", action="store_true")
     parser.add_argument("--a55-camera-config", type=Path)
+    parser.add_argument("--a55-camera-extras", action="store_true")
     args = parser.parse_args()
     patched = patch_config(args.donor.read_bytes(), stock_recording=args.stock_recording,
                            v7_uhd60=args.v7_uhd60,
-                           a55_config=args.a55_camera_config.read_bytes() if args.a55_camera_config else None)
+                           a55_config=args.a55_camera_config.read_bytes() if args.a55_camera_config else None,
+                           a55_extras=args.a55_camera_extras)
     with args.output.open("xb") as destination:
         destination.write(patched)
 

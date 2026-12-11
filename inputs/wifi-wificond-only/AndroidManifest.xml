@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Experimental: selects the wificond backend in the donor Wi-Fi service. Own package, new path: replaces no Samsung overlay. Priority 100 makes this single value win over priority-0 product overlays. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.deathui.a55.wifi.wificond.resources"
+    android:versionCode="1"
+    android:versionName="1.0-byi4-wificond-only-test">
+    <application android:hasCode="false" android:extractNativeLibs="false"/>
+    <overlay android:targetPackage="com.android.wifi.resources"
+        android:targetName="WifiCustomization" android:isStatic="true" android:priority="100"/>
+</manifest>

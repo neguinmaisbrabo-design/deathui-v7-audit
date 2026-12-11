@@ -1,0 +1,201 @@
+name: DeathUI 9 1.0.6 compatibility audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.6-compatibility-audit.yml]
+permissions:
+  contents: read
+jobs:
+  donor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and mount the pinned 1.0.4 system
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/ndk /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          work="$RUNNER_TEMP/compatibility"
+          mkdir -p "$work/mount"
+          cd "$work"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          cat > parts.sha256 <<'EOF'
+          71475e0e767e7c4e953123344fb300a5aabf70d87025f4148ae58754d3ef82e9  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part01
+          92589326e3605ef5681ca07404e7fc6dfaaefebb4d8463d897992491b3e278d6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part02
+          28cabf6c281797c007eb848939d79b6b4a4341a3745408e58faf202d1a9e6510  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part03
+          49494b04de7ca468744ac90b9202d9331563f2985893d65466de546011ae8de6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part04
+          EOF
+          curl -fLsS --max-time 60 --retry 3 https://api.github.com/repos/DeathThoughts/deathui-v7-audit/releases/tags/deathui9-1.0.4-experimental-a556e -o release.json
+          while read -r digest part; do
+            jq -e --arg part "$part" --arg digest "sha256:$digest" \
+              '[.assets[] | select(.name == $part) | .digest] == [$digest]' release.json >/dev/null
+          done < parts.sha256
+          while read -r digest part; do
+            curl -fLsS --max-time 900 --retry 3 --retry-all-errors "$base/$part" -o "$part"
+            echo "$digest  $part" | sha256sum -c
+            cat "$part" >> "$archive"
+            rm "$part"
+          done < parts.sha256
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c
+          unzip -p "$archive" system.img > system.img
+          rm "$archive"
+          echo 'be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262  system.img' | sha256sum -c
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$work/system.img" "$work/mount"
+      - name: Trace supported camera, UI and framework components
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compatibility"
+          mkdir -p out/compatibility
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          python3 - "$work" "$bt" out/compatibility <<'PY'
+          import hashlib, io, pathlib, re, runpy, struct, subprocess, sys, xml.etree.ElementTree as ET, zipfile
+          work, bt, out = map(pathlib.Path, sys.argv[1:])
+          system = work / 'mount/system'
+          patterns = {
+              'camera': r'^SamsungCamera[.]apk$',
+              'settings': r'^(SecSettings|Settings)[.]apk$',
+              'systemui': r'^SystemUI[.]apk$',
+              'home': r'(OneUIHome|TouchWizHome|SecLauncher|SamsungLauncher|Launcher3).*?[.]apk$',
+              'health': r'^(SamsungDeviceHealthManagerService|SamsungHealth|SHealth)[.]apk$',
+              'framework': r'^(framework|services)[.]jar$',
+              'cellbroadcast': r'CellBroadcast.*[.]apk$',
+              'apex': r'(nfcservices|tethering)[.](a|ca)pex$',
+              'localtm': r'LocalTM.*[.]so$',
+              'sem': r'libsec_sem.*[.]so$',
+          }
+          terms = {
+              'camera': r'HORIZON[_ -]?LOCK|HorizonLock|SUPER_STEADY_HORIZONTAL|SuperSteady|SuperVdis|VdisMode|LocalTM',
+              'settings': r'nativeblur|launcher_anim_type|live.blur|captured.blur|animation.type|launcher.animation|surface.transition',
+              'systemui': r'live.blur|captured.blur|surface.transition|navigationbar.gesture|aod.fullscreen',
+              'home': r'live.blur|captured.blur|animation.type|launcher.animation|surface.transition|HighEnd',
+              'health': r'OverheatComplexType|siop_model|knox|HealthService',
+              'framework': r'SEC_ESE_Service|ISehSem|SemService|SiopModel|FloatingFeatureHooks|persist[.]sys[.]unica|live.blur|launcher.animation',
+              'cellbroadcast': r'GSM_BROADCAST|ACTION_CELL_BROADCAST|CellBroadcastConfigService',
+          }
+          found = {group: [] for group in patterns}
+          for item in system.rglob('*'):
+              if item.is_symlink() or not item.is_file():
+                  continue
+              for group, pattern in patterns.items():
+                  if re.search(pattern, item.name, re.I):
+                      found[group].append(item)
+                      break
+          with (out / 'components.tsv').open('w') as report:
+              print('group', 'path', 'bytes', 'sha256', sep='\t', file=report)
+              for group, paths in found.items():
+                  if not paths:
+                      print(group, 'absent', '-', '-', sep='\t', file=report)
+                  for item in sorted(paths):
+                      with item.open('rb') as component:
+                          digest = hashlib.file_digest(component, 'sha256').hexdigest()
+                      print(group, item.relative_to(system), item.stat().st_size, digest, sep='\t', file=report)
+                      if group in terms:
+                          with zipfile.ZipFile(item) as archive:
+                              matches = set()
+                              for name in archive.namelist():
+                                  if re.fullmatch(r'classes(?:\d+)?[.]dex', name):
+                                      for match in re.findall(rb'[ -~]{6,300}', archive.read(name)):
+                                          value = match.decode('ascii')
+                                          if re.search(terms[group], value, re.I):
+                                              matches.add((name, value))
+                              (out / f'{item.stem}-dex.tsv').write_text(''.join(
+                                  f'{name}\t{value}\n' for name, value in sorted(matches)))
+                      if group in ('settings', 'systemui', 'home', 'camera', 'cellbroadcast', 'health'):
+                          with (out / f'{item.stem}-manifest.txt').open('w') as report_manifest:
+                              subprocess.run([bt/'aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', item],
+                                             stdout=report_manifest, check=True)
+                      if group in ('localtm', 'sem'):
+                          with (out / f'{item.stem}-elf.txt').open('w') as elf_report:
+                              subprocess.run(['readelf', '-n', '-d', item], stdout=elf_report, check=True)
+
+          hdr = runpy.run_path('tools/patch-byi4-mfhdr.py')
+          camera = system / 'priv-app/SamsungCamera/SamsungCamera.apk'
+          camera_bytes = camera.read_bytes()
+          assert hashlib.sha256(camera_bytes).hexdigest() == hdr['APK_SHA']
+          with zipfile.ZipFile(io.BytesIO(camera_bytes)) as apk:
+              assert hashlib.sha256(apk.read('lib/arm64-v8a/libmpbase.so')).hexdigest() == hdr['MP_SHA']
+              node = apk.read('lib/arm64-v8a/libnode-jni.so')
+              assert all(marker in node for marker in (b'mfhdr', b'_tag_ARC_HDR_Param_V2', hdr['LIB'].encode()))
+          (out / 'camera-dependency.txt').write_text(
+              f'SamsungCamera.apk {hdr["APK_SHA"]}\nlibmpbase.so {hdr["MP_SHA"]}\nMFHDR v2 wrapper markers present\n')
+
+          siop = runpy.run_path('tools/patch-byi4-siop.py')
+          framework = system / 'framework/framework.jar'
+          dex = work / 'framework.dex'
+          with zipfile.ZipFile(framework) as jar:
+              dex.write_bytes(jar.read(siop['SOURCE_DEX']))
+          with subprocess.Popen([bt/'dexdump', '-d', dex], text=True, errors='replace',
+                                stdout=subprocess.PIPE) as disassembly:
+              selected = False
+              method = []
+              for line in disassembly.stdout:
+                  if re.search(r'\|\[[0-9a-f]+\] ', line):
+                      selected = 'android.content.res.AssetManager.open:(Ljava/lang/String;I)Ljava/io/InputStream;' in line
+                  if selected:
+                      method.append(line)
+              assert disassembly.wait() == 0
+          method = ''.join(method)
+          assert all(marker in method for marker in ('com.sec.android.sdhms', 'siop_model', 'nativeOpenAsset'))
+          raw_dex = dex.read_bytes()
+          table = struct.unpack_from('<I', raw_dex, 60)[0]
+          literals = []
+          for index in re.findall(r'const-string(?:/jumbo)?.*?// string@([0-9a-f]+)', method):
+              offset = struct.unpack_from('<I', raw_dex, table + 4 * int(index, 16))[0]
+              while raw_dex[offset] & 0x80:
+                  offset += 1
+              offset += 1
+              literals.append(raw_dex[offset:raw_dex.index(0, offset)])
+          sealed, = (value.decode('ascii') for value in literals if re.fullmatch(rb'[A-Za-z0-9+/]{1024,}={0,2}', value))
+          siop['verify_embedded_policy'](f'    const-string/jumbo v0, "{sealed}"')
+          sdhms = system / 'priv-app/SamsungDeviceHealthManagerService/SamsungDeviceHealthManagerService.apk'
+          assert hashlib.sha256(sdhms.read_bytes()).hexdigest() == siop['DONOR_SDHMS_SHA256']
+          (out / 'siop.txt').write_text(
+              f'Adapted policy {siop["ADAPTED_POLICY_SHA256"]}\n'
+              f'Signed SDHMS {siop["DONOR_SDHMS_SHA256"]}\n')
+
+          features = ET.parse(system / 'etc/floating_feature.xml').getroot()
+          (out / 'ui-features.txt').write_text(''.join(
+              f'{name}={features.findtext(name)}\n' for name in (
+                  'SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_3D_SURFACE_TRANSITION_FLAG',
+                  'SEC_FLOATING_FEATURE_LAUNCHER_CONFIG_ANIMATION_TYPE',
+                  'SEC_FLOATING_FEATURE_LCD_CONFIG_AOD_FULLSCREEN')))
+
+          with (out / 'overlay-order.txt').open('w') as overlay:
+              for partition in ('system', 'system_ext', 'product'):
+                  root = system if partition == 'system' else system / partition
+                  for name in ('overlay/config/config.xml', 'overlay/partition_order.xml'):
+                      config = root / name
+                      print(f'== {partition}/{name}', file=overlay)
+                      if config.is_file():
+                          print(config.read_text(), file=overlay)
+                      else:
+                          print('Absent from the pinned system image', file=overlay)
+          PY
+      - name: Verify the diagnostic report manifest
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d out/compatibility || exit 0
+          cd out/compatibility
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS
+          test -s SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Unmount the reference image
+        if: always()
+        run: |
+          root="$RUNNER_TEMP/compatibility/mount"
+          if mountpoint -q "$root"; then sudo umount "$root"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DeathUI9-1.0.6-compatibility-audit
+          path: out/compatibility/
+          if-no-files-found: error
+          retention-days: 14

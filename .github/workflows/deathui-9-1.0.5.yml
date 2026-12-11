@@ -1,0 +1,66 @@
+name: DeathUI 9 1.0.5 (patch 1.0.4 in place)
+on:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.5.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare disk and erofs-utils
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/ndk /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          curl -fLsS --retry 4 https://deb.debian.org/debian/pool/main/e/erofs-utils/erofs-utils_1.8.6-1_amd64.deb -o "$RUNNER_TEMP/erofs.deb"
+          echo "81042b8c0c3eb63699aa7d0763dceedc675a747d9f5cfebf914b4160233f411e  $RUNNER_TEMP/erofs.deb" | sha256sum -c
+          dpkg-deb -x "$RUNNER_TEMP/erofs.deb" "$RUNNER_TEMP/erofs"
+          (cd releases/1.0.5 && sha256sum -c SHA256SUMS)
+          df -h
+      - name: Download and verify the 1.0.4 image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl" && cd "$RUNNER_TEMP/dl"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          for f in SHA256SUMS ARCHIVE-SHA256.txt DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part0{1,2,3,4}; do
+            curl -fL --retry 4 --retry-all-errors -sS -o "$f" "$base/$f"
+          done
+          sha256sum -c SHA256SUMS
+          cat DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part0? > DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          rm *.part0?
+          sha256sum -c ARCHIVE-SHA256.txt
+          unzip -p DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip system.img > "$GITHUB_WORKSPACE/system-1.0.4.img"
+          rm DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+      - name: Build 1.0.5 and check it is the exact image the OTA patches target
+        run: |
+          set -euo pipefail
+          mkdir out
+          python3 tools/build-1.0.5-from-1.0.4.py system-1.0.4.img out/system.img --repo . --erofs "$RUNNER_TEMP/erofs/usr/bin" 2>&1 | grep -v "read inode failed" | tail -4
+          rm system-1.0.4.img
+          echo "f35c48bde7b20bde8a80dff6a19476aeb87e2639458494fc6d6b3660adec0a64  out/system.img" | sha256sum -c
+          (cd out && sha256sum system.img > SHA256SUMS && stat -c %s system.img > SYSTEM-IMAGE.size)
+          cp releases/1.0.5/BUILD-STATUS.txt out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-A556E-BYI4-1.0.5-EXPERIMENTAL
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-1.0.5-OTA-UNSIGNED
+          path: |
+            releases/1.0.5/*.zip
+            releases/1.0.5/portal-draft.json
+            releases/1.0.5/SHA256SUMS
+            releases/1.0.5/OTA-README.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

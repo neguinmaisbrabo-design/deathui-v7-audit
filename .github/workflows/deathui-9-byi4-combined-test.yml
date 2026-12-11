@@ -6,15 +6,19 @@ on:
         description: Test V7-style 4K60 camera profiles
         type: boolean
         default: true
+      camera_extras:
+        description: Experimental camera HDR, post-processing and Pro extras (needs 4K60)
+        type: boolean
+        default: true
   push:
-    branches: [deathui-9, deathui-9-a55-compat, deathui-9-a55-followup]
+    branches: [deathui-9, deathui-9-a55-compat, deathui-9-a55-followup, ccr-e5a8ae42-a2aq1u]
     paths: [.github/workflows/deathui-9-byi4-combined-test.yml]
 permissions:
   actions: read
   contents: read
 jobs:
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name != 'deathui-9-a55-followup' || contains(github.event.head_commit.message, '[build tester]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'deathui-9-a55-followup' && github.ref_name != 'ccr-e5a8ae42-a2aq1u') || contains(github.event.head_commit.message, '[build tester]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -25,12 +29,40 @@ jobs:
           run-id: 47035294060
           name: DeathUI9-A556E-BYI4-stability-camera
           path: source
+      # The pinned jadx artifact (run 47144627987) expired; fetch the same release and verify both hashes.
+      - name: Fetch the pinned bytecode tools
+        shell: bash
+        run: |
+          mkdir -p tools-cache
+          curl -fLsS --retry 4 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o "$RUNNER_TEMP/jadx.zip"
+          echo "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3  $RUNNER_TEMP/jadx.zip" | sha256sum -c
+          unzip -p "$RUNNER_TEMP/jadx.zip" lib/jadx-1.5.7-all.jar > tools-cache/jadx-1.5.7-all.jar
+      # Optional cross-check source for the Wi-Fi overlayable list.
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           github-token: ${{ github.token }}
-          run-id: 47144627987
-          name: DeathUI9-bytecode-tools
-          path: tools-cache
+          run-id: 47477204247
+          name: DeathUI9-component-diagnostics
+          path: components
+      - name: Build the Wi-Fi overlays and test modules
+        shell: bash
+        run: |
+          args=()
+          capex=components/system/apex/com.android.wifi.capex
+          if [[ -f $capex ]]; then
+            echo "379d3dceafcb72014e175c9df47563d352abe22abefdd2dc54e845e3da03dc23  $capex" | sha256sum -c
+            work=$(mktemp -d)
+            unzip -q "$capex" original_apex -d "$work"
+            unzip -q "$work/original_apex" apex_payload.img -d "$work"
+            debugfs -R "dump /priv-app/ServiceWifiResources@CP2A.260605.016/ServiceWifiResources.apk $work/ServiceWifiResources.apk" "$work/apex_payload.img"
+            echo "9cf5557a6054073f7a1f63a3e592fe4b4dc1f20da2f62311688c24328dbb4373  $work/ServiceWifiResources.apk" | sha256sum -c
+            args=(--overlayable-apk "$work/ServiceWifiResources.apk")
+          else
+            echo "Component artifact unavailable; using the committed overlayable list only."
+          fi
+          tools/build-wifi-overlays.sh "$RUNNER_TEMP/wifi-overlays" "${args[@]}"
+          rm -rf components
       - name: Verify source and EROFS tools
         shell: bash
         run: |
@@ -43,7 +75,9 @@ jobs:
         shell: bash
         env:
           JAVA_TOOL_OPTIONS: -Xmx1200m
-          V7_UHD60: ${{ (github.event_name == 'push' && github.ref_name == 'deathui-9-a55-followup') || inputs.v7_uhd60 }}
+          # Push builds on the follow-up and session branches always include the V7 UHD60 profiles.
+          V7_UHD60: ${{ (github.event_name == 'push' && (github.ref_name == 'deathui-9-a55-followup' || github.ref_name == 'ccr-e5a8ae42-a2aq1u')) || inputs.v7_uhd60 }}
+          CAMERA_EXTRAS: ${{ (github.event_name == 'push' && github.ref_name == 'ccr-e5a8ae42-a2aq1u') || inputs.camera_extras }}
         run: |
           base64 -d <<'BYI4_PROFILE' | gzip -dc > "$RUNNER_TEMP/siop-byi4.xml"
           H4sIAAAAAAAAA+1YbVPiSBD+7q+YnfviuoJJIMimQCsEdLkFzRmsXevqipqFWUwZkmwSXK3ix1/P
@@ -76,7 +110,12 @@ jobs:
           if [[ "$V7_UHD60" == true ]]; then
             recording_args+=(--v7-uhd60)
             camera_sha=351f6529a18ab2373378acf784678bdc6731e24da9644254767c9d9ee8c5c92d
+            if [[ "$CAMERA_EXTRAS" == true ]]; then
+              recording_args+=(--a55-camera-extras)
+              camera_sha=3b442ad4e04be0383b0132879124ef633a4e27f5102e3d4608dd81fc7e08d488
+            fi
           fi
+          echo "V7 UHD60: ${V7_UHD60:-false}; camera extras: ${CAMERA_EXTRAS:-false}; expected camera XML $camera_sha"
           python3 tools/repack-byi4-camera.py source/system.img output/system.img \
             --tools "$RUNNER_TEMP/erofs/usr/bin" \
             --source-camera-sha256 abd79e952fbedc836a6565deb84de06a257eb22e7b1a584423f58754d2e17b0b \
@@ -86,17 +125,23 @@ jobs:
             --a55-camera-config inputs/byi4-camera-feature.xml \
             --experimental-stock-srib inputs/experimental-srib \
             --a55-branding \
+            --system-ext-overlays "$RUNNER_TEMP/wifi-overlays" \
             --smali-jar "$PWD/tools-cache/jadx-1.5.7-all.jar" "${recording_args[@]}"
           dump="$RUNNER_TEMP/erofs/usr/bin/dump.erofs"
           "$dump" --cat --path=/system/cameradata/camera-feature.xml output/system.img > "$RUNNER_TEMP/camera-feature.xml"
           echo "$camera_sha  $RUNNER_TEMP/camera-feature.xml" | sha256sum -c
           "$dump" --cat --path=/system/etc/floating_feature.xml output/system.img > "$RUNNER_TEMP/floating-feature.xml"
           python3 -c 'import sys, xml.etree.ElementTree as E; r=E.parse(sys.argv[1]).getroot(); assert r.findtext("SEC_FLOATING_FEATURE_SETTINGS_CONFIG_BRAND_NAME") == "Galaxy A55 5G"; assert r.findtext("SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME") == "siop_r14s_s5e9955"' "$RUNNER_TEMP/floating-feature.xml"
-          for file in /system/cameradata/camera-feature.xml /system/framework/framework.jar /system/etc/floating_feature.xml /system/etc/vintf/manifest.xml; do
+          for name in DeathUIWifiBandA55 DeathUIWifiWificondFallbackA55; do
+            "$dump" --cat --path=/system/system_ext/overlay/$name/$name.apk output/system.img | cmp - "$RUNNER_TEMP/wifi-overlays/$name.apk"
+          done
+          for file in /system/cameradata/camera-feature.xml /system/framework/framework.jar /system/etc/floating_feature.xml /system/etc/vintf/manifest.xml \
+              /system/system_ext/overlay/DeathUIWifiBandA55/DeathUIWifiBandA55.apk \
+              /system/system_ext/overlay/DeathUIWifiWificondFallbackA55/DeathUIWifiWificondFallbackA55.apk; do
             digest=$("$dump" --cat --path="$file" output/system.img | sha256sum)
             printf '%s  %s\n' "${digest%% *}" "$file"
           done > output/SYSTEM-FILES.sha256
-          (cd output && sha256sum system.img > SHA256SUMS && cat SHA256SUMS && stat -c '%s' system.img)
+          (cd output && sha256sum system.img > SHA256SUMS && cat SHA256SUMS && stat -c '%s' system.img | tee SYSTEM-IMAGE.size)
           cat > output/BUILD-MANIFEST.txt <<'MANIFEST'
           Target: SM-A556E / a55x with A556EXXSABYI4 firmware
           Baseline system: Actions run 47035294060
@@ -106,14 +151,23 @@ jobs:
           Payload: system.img only. Use the stock BYI4 vendor, ODM and existing boot chain.
           Validation: offline EROFS readback, file metadata and partition size checks.
           Experimental native camera: BYI4 CNN, HumanAware and OpenCV. Verify Portrait, AI Eraser and regular camera use.
-          Separate component: SoftapOverlay-wificond-test.apk targets the product overlay slot and is signed with a CI test certificate.
-          The optional overlay selects the legacy wificond backend and carries the stock channel settings.
+          Wi-Fi (in image, /system/system_ext/overlay, label vendor_overlay_file, CI test signing key):
+            DeathUIWifiBandA55 (com.deathui.a55.wifi.band.resources): static, sets config_wifi5ghzSupport=true. Always active.
+            DeathUIWifiWificondFallbackA55 (com.deathui.a55.wifi.wificond.fallback.resources): non-static, ships DISABLED.
+              Sets config_wificondMigrationEnabled=false. Enable only if 5 GHz channels stay empty:
+              su -c 'sh wifi-overlay-test.sh fallback on' then reboot; 'fallback off' then reboot to undo.
+          Do not install the deathui-wifi-overlay-* modules or SoftapOverlay-wificond-test.apk on this image; they are for older images.
+          Legacy component: SoftapOverlay-wificond-test.apk targets the product overlay slot and is signed with a CI test certificate.
           Excluded: Knox Guard identity changes, NFC and Cast picker APEX changes. The image retains its original signed modules.
           Open: hardware validation of hotspot and camera candidates, saved hotspot bands, cellular drops, silent A2DP, fullscreen AOD and emergency alert reception.
           MANIFEST
-          printf 'Experimental V7 UHD60 profiles: %s\nCamera XML SHA-256: %s\n' "${V7_UHD60:-false}" "$camera_sha" >> output/BUILD-MANIFEST.txt
+          printf 'Experimental V7 UHD60 profiles: %s\nExperimental camera extras (HDR/HDR10+, post processing, Pro): %s\nCamera XML SHA-256: %s\n' "${V7_UHD60:-false}" "${CAMERA_EXTRAS:-false}" "$camera_sha" >> output/BUILD-MANIFEST.txt
           printf 'Source commit: %s\n' "$GITHUB_SHA" >> output/BUILD-MANIFEST.txt
           cp tools/validate-byi4-on-device.sh output/
+          mkdir -p output/wifi-overlay
+          cp "$RUNNER_TEMP"/wifi-overlays/*.apk "$RUNNER_TEMP"/wifi-overlays/*.zip "$RUNNER_TEMP"/wifi-overlays/*.files.txt \
+            "$RUNNER_TEMP"/wifi-overlays/COMPONENTS.sha256 output/wifi-overlay/
+          cp tools/wifi-overlay-test.sh output/
       - name: Package the experimental product Wi-Fi overlay
         shell: bash
         run: |
@@ -137,8 +191,8 @@ jobs:
           (cd output && sha256sum SoftapOverlay-wificond-test.apk > COMPONENTS.sha256)
       - uses: actions/upload-artifact@v7
         with:
-          name: DeathUI9-A556E-BYI4-macro-camera-test
+          name: DeathUI9-A556E-BYI4-wifi5g-test
           path: output/
           compression-level: 0
           if-no-files-found: error
-          retention-days: 5
+          retention-days: 14

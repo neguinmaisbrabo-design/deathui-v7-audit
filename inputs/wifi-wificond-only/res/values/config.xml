@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Donor default is true (direct nl80211). False selects the legacy wificond path that the BYI4 stack uses. -->
+    <bool name="config_wificondMigrationEnabled">false</bool>
+</resources>

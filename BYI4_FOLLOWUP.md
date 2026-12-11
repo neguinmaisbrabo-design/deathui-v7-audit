@@ -97,3 +97,140 @@ Run the on-device validation script with Wi-Fi off to compare Roblox against a b
 - The earbuds paired and reached an active A2DP media route with SBC. At 09:04:48 and 09:05:08 the Samsung hardware-offload session was created. The audio HAL then reported that the route was not ready and that its stream had not started. The log also shows a parallel software-encoding session, so a hardware-offload defect remains a hypothesis. Test a local audio file with Developer options → Disable Bluetooth A2DP hardware offload on, restart, reconnect and repeat. The smoke test records the offload properties, Bluetooth profiles and audio-policy route.
 - The dialog is Android's `NsdPickerActivity` and repeatedly accompanies discovery of `_googlecast._tcp.local` while Spotify is active. [Connectivity source patch](patches/connectivity-deny-gms-cast-picker.patch) rejects only Google Play services Cast discovery that would launch the picker, using the existing permission-failure callback before opening the dialog. Requests that can already discover without a picker and requests from other callers retain their existing behavior. Disabling the picker activity alone is unsafe because the matched Android 17 launch path calls `startActivityAsUser` without catching a missing activity.
 - The patch applies to AOSP Connectivity `android17-qpr2-release`. The DeathUI image uses a prebuilt tethering APEX. Deployment requires matching its service bytecode, rebuilding or patching the service and signing the resulting APEX with the target ROM's trusted signing setup. The ROM artifact still contains the original service.
+
+## December 6 Wi-Fi overlay test round and offline findings
+
+Session branch `ccr-e5a8ae42-a2aq1u`, based on `fe791a9`. Nothing in this round builds or repacks a system image, changes the firmware base, or merges into `deathui-9-a55-followup`. Stock A55 One UI 9 data is a diagnostic reference only. That capture ran a custom kernel, SELinux Permissive and a load average near 20. Hardware functionality remains unverified until testers confirm it.
+
+### 5 GHz SoftAP: corrected explanation
+
+The earlier note above attributed the empty 5 GHz SoftAP channel list to the channel backend alone. That is incomplete:
+
+- The donor `service-wifi.jar` sets SoftAP feature bit 64 (5 GHz) in `ApConfigUtil.updateCapabilityFromResource` only when `isSoftApBandSupported(2)` is true. That requires both `config_wifi5ghzSupport` and `config_wifiSoftap5ghzSupported`.
+- The donor default for `config_wifi5ghzSupport` is `false`. When the band is unsupported, the 5 GHz SoftAP channel list is never filled. `checkSupportAllConfiguration` then rejects any saved configuration containing band 2 with "5Ghz band requires HAL support".
+- Mask 45 = 109 − 64, so the observed masks are consistent with that resource gate. Stock A55 resolves `config_wifi5ghzSupport=true`.
+- Mask 109 after a fix would be an *expected* result only. A pass needs the 5 GHz channel list, a 5 GHz start, the saved 2.4 + 5 GHz configuration accepted, and a client joining and passing traffic.
+
+### Separate overlay test modules
+
+Two independent static RROs target `com.android.wifi.resources` / `WifiCustomization` at priority 100. Each changes exactly one key. The build asserts this, and asserts the two share no key.
+
+| Module zip | Overlay package | Key |
+| --- | --- | --- |
+| `deathui-wifi-overlay-band.zip` | `com.deathui.a55.wifi.band.resources` | `config_wifi5ghzSupport=true` |
+| `deathui-wifi-overlay-wificond.zip` | `com.deathui.a55.wifi.wificond.resources` | `config_wificondMigrationEnabled=false` |
+| `deathui-wifi-overlay-band-wificond.zip` | both | both |
+
+- **Coexistence.** The modules only add new paths, `/product/overlay/DeathUIWifi{Band,Wificond}A55/`. No Samsung APK is replaced, so there is no duplicate package name and no signature conflict. `inputs/wificond-test/` is unchanged and not shipped.
+- **Overlayable.** The `WifiCustomization` policy is `odm|product|system|vendor` and contains both keys. `inputs/wifi-overlayable/WifiCustomization.txt` is the `aapt2 dump overlayable` of the donor `ServiceWifiResources.apk` (SHA-256 `9cf5557a…4373`, from `com.android.wifi.capex` `379d3dce…dc23`). CI re-verifies it against the artifact while that artifact exists.
+- **Labels.** Android 17 `plat_file_contexts` maps `/(product|system/product)/overlay(/.*)?` to `system_file`. The donor product overlays are `system_file`, `0:0`, 0755/0644, and the module sets the same values.
+- **Precedence** (donor `OverlayConfig`):
+  - Partition order is system, vendor, odm, oem, product, system_ext, `/prism`, carrier. `/product/overlay/partition_order.xml` can override it.
+  - In a partition **without** `overlay/config/config.xml`, static overlays are enabled and immutable, ordered by target, then priority, then path.
+  - In a partition **with** that file, unlisted overlays default to **disabled** and mutable. The donor product has no `config.xml`. The status helper records the device's actual files.
+  - A system_ext or `/prism` (CSC) overlay on the same key would still win over product. The status lookups show the resolved value.
+- **Root managers.** Magisk mounts module `system/product` natively. KernelSU ≥ 3.0 and APatch need a mount metamodule such as meta-overlayfs ([KernelSU](https://kernelsu.org/guide/metamodule.html), [meta-overlayfs](https://modules.kernelsu.org/module/meta-overlayfs), [APatch](https://apatch.dev/meta-module.html)). Without one the module installs but is **not mounted**, and `status` reports exactly that.
+- **Install safety.**
+  - `customize.sh` aborts unless the vendor fingerprint is `a55x … A556EXXSABYI4`.
+  - It aborts if a target path already exists from anything other than this module.
+  - All variants share the module id `deathui_wifi_overlay_test`. The managers stage a fresh `modules_update` copy, so switching variants leaves no stale files.
+  - The helper checks the zip SHA-256 against `COMPONENTS.sha256` from the same artifact and refuses when no Magisk/KernelSU/APatch command is found.
+- **Workflow.** `.github/workflows/deathui-9-wifi-overlays.yml` builds only these KB-size components. The combined system workflow is not modified, so these changes cannot trigger a system build.
+  - First run [47585513225](https://github.com/DeathThoughts/deathui-v7-audit/actions/runs/47585513225) failed: a relative output path broke after `cd`. This was fixed in `9f86391`.
+  - Run [47585578410](https://github.com/DeathThoughts/deathui-v7-audit/actions/runs/47585578410) passed, including the overlayable cross-check against the donor APK. [Artifact `DeathUI9-A55-wifi-overlay-test`](https://github.com/DeathThoughts/deathui-v7-audit/actions/runs/47585578410/artifacts/15959983101), retained until 2027-01-05.
+  - Each build uses a fresh throwaway signing key, so zip hashes differ between runs. Always verify against the `COMPONENTS.sha256` in the same artifact.
+
+### Which product partition do testers run? (hypothesis, unverified)
+
+The donor `product.img` (SHA-256 `3376a468…0c44cbc`, donor product plus `set-a55-device.py`) contains:
+- `WifiRROverlayApp.apk` (`com.samsung.android.wifi.resources`), which already sets `config_wifi5ghzSupport=true` and `config_wificondMigrationEnabled=false`
+- `P2pAwareOverlay`, h2e, wifilock and other Wi-Fi RROs
+- a `SoftapOverlay` that **declares 6 GHz**: `config_wifi6ghzSupport`, `config_wifiSoftap6ghzSupported`, LOHS 6 GHz, 6g channel list 1–233. The A55 has no 6 GHz radio.
+
+Evidence that the logged tester device runs something else:
+- In the DeathUI log (`deathui9-test.zip`), 14 donor-product packages that appear in the stock UI9 log never appear: the main Wi-Fi overlay, h2e, p2paware, wifilock, the telecom UI RRO, safety center, verifier and others.
+- The tester's SoftapOverlay was byte-identical to stock A55's (channel 149, no 6 GHz).
+
+So that device most likely runs a non-donor product, possibly stock BYI4. `wifi-overlay-test.sh status` records `ro.product.build.fingerprint` and `/product/etc/build.prop` to settle this. If testers do flash the donor product, its 6 GHz declaration is a separate issue to fix before release. Nothing was changed for it this round.
+
+### Build identity check
+
+`tools/validate-byi4-on-device.sh` now always writes `build-identity.txt`, and all earlier captures are kept. It contains:
+- slot, dynamic-partition and Virtual A/B properties
+- product, system_ext and vendor fingerprints
+- the mounts, the `/dev/block/mapper` listing, `dmctl` table and `snapshotctl dump` where available, and the snapshot-boot marker
+- MATCH or "DIFFERS (needs review)" for the four tester file hashes: camera XML, framework.jar, floating_feature.xml, VINTF manifest
+
+The optional `--full-system-hash`:
+1. Resolves `/dev/block/mapper/system$slot`.
+2. Requires a block device of at least 6,616,592,384 bytes.
+3. Reads exactly 1,615,379 4 KiB blocks and confirms `dd` reported that count.
+4. Only then reports MATCH or DIFFERS against `5c69ec45…bdc49`. Anything else is INCONCLUSIVE.
+
+A difference needs review: another build, a pending snapshot or merge, or a modified file can cause it. It is not by itself proof of a wrong build.
+
+### ISehSem/default wait (offline trace, no fix applied)
+
+- **Caller chain.** In the DeathUI log a single system_server binder thread (PID 1283, TID 1901) logged "Waited one second for vendor.samsung.hardware.security.sem.ISehSem/default" 1,827 times between 20:52:45 and 21:23:23. `ctl.interface_start` for that interface failed. The chain:
+  - `SystemServer` registers `SemService` ("SEC_ESE_Service") unconditionally.
+  - `SemService` loads `libsec_sem.so` → `libsec_semTlc.so` → `libsec_semAidl.so`, which calls `AServiceManager_waitForService` for `ISehSem/default`.
+  - The donor `SemService` hard-codes the S26 FE secure element (`chipVendor="GEMALTO"`, `cosName="UT8.3U"`). `sem_daemon` starts at early-boot from `/system/etc/init/sem_early.rc`.
+- **BYI4 vendor.** It declares no `vendor.samsung.hardware.security.sem` HAL in any VINTF manifest fragment and ships no service for it. The donor framework matrix lists it as an AIDL HAL, which is optional, so this is not a VINTF boot failure.
+- **Stock UI9 reference.** The stock A55 One UI 9 capture contains no ISehSem lines.
+- **Impact.** One permanently blocked system_server binder thread, plus log spam. It may contribute to load, but that is unmeasured. The trigger before 20:52:45 is outside the captured buffer.
+- **Possible remedies, to review and not applied:**
+  - Make the client honour the device's actual eSE configuration, as the stock A55 framework does.
+  - Return `ERROR_NOT_SUPPORTED` when the HAL is not declared.
+
+  Either one needs the stock A55 UI9 `SemService` and `libsec_sem*` for comparison first. Do not add a fake HAL or relax SELinux.
+
+### Bluetooth audio HAL (offline check)
+
+- The BYI4 vendor declares only `vendor.samsung.hardware.bluetooth.audio` AIDL **version 2** (`ISehBluetoothAudioProviderFactory/default`). It does not declare `android.hardware.bluetooth.audio`.
+- The donor `com.android.bt` APEX `libbluetooth_jni.so` is built against `vendor.samsung.hardware.bluetooth.audio-V2-ndk` and also references the Samsung HIDL 2.0/2.1 provider factories. The AIDL interface version matches.
+- The donor framework compatibility matrix does not list the Samsung AIDL HAL. servicemanager accepts it from the device manifest, so this is not a version mismatch.
+- The silent-audio report therefore still needs the planned on-device comparison: re-pair after `PIN_OR_KEY_MISSING`, then A2DP offload on vs off on the same headset, with `dumpsys bluetooth_manager` and `media.audio_policy`.
+
+### Debloat dependency inventory (read-only)
+
+`tools/debloat-inventory.sh` produced [reports/debloat-inventory-donor.tsv](reports/debloat-inventory-donor.tsv) from the pinned build-input system (`8bbf0e11…`, including system_ext) and the donor product. It covers 420 APKs (system 381, product 39). For each it records partition, privileged, persistent, `sharedUserId`, required `uses-library`, and the configuration files that name the package.
+
+- **Persistent, do not remove:** systemui, phone, se, the Samsung NFC app, imsservice, networkstack, ons, sdhms, teegris tui_service, sve, mdx, cloptimizer, diagmonagent, tasmanager, intc, and the bixby wakeup service.
+- **Shared UIDs:** 92 packages share `android.uid.system`.
+- **Required libraries:** 39 packages declare required libraries, most often `samsungkeystoreutils`, `sec_platform_library`, `saiv` and `org.apache.http.legacy`.
+
+No package was removed. Define the removal list against this inventory, then verify Now Brief, USB OTG, NFC and the Google picker on hardware.
+
+### target2ota (reviewed at `9dca637`, not integrated)
+
+It converts a target-files ZIP into a recovery-flashable, block-based full OTA: img2sdat + brotli, a prebuilt aarch64 `update-binary`, signed with the AOSP test key. It is not safe for DeathUI 9 as it stands:
+
+- Its dynamic-partition op list starts with `remove_all_groups` and re-adds only the partitions in the ZIP. A system/product-only package would delete the BYI4 vendor, ODM and dlkm logical partitions.
+- It flashes any `boot`, `dtbo`, `vendor_boot`, `init_boot` or `recovery` image present, which would touch the boot chain.
+- It writes non-A/B block updates on a Virtual A/B device. That belongs to the separate A/B/OTA task.
+- DeathUI produces raw images. `META/misc_info.txt`, `IMAGES/` and `recovery.fstab` would have to be synthesized.
+- Its prebuilts and submodules have unverified provenance.
+
+It could later provide a single flashable ZIP, after the A/B investigation and with an op list that preserves the vendor partitions.
+
+### Separate items and expiring inputs
+
+- Knox Guard (UID 5959 identity; kg30 vs `tlc.kg` v2 HAL) is unrelated to APEX signing. NFC and Cast still need the ROM's trusted APEX signing. APEX verification stays enabled.
+- Artifact expiry. These cannot be extended from here; re-hosting them is the owner's decision:
+  - bytecode tools 15744669639 expired 2026-12-05 15:56 UTC. A verified local jadx copy matches `31d8d8ad…`.
+  - component diagnostics 15914681094: 2026-12-07 04:17 UTC.
+  - stability baseline 15685653225: 2026-12-08 04:34 UTC.
+  - tester ZIP 15915634266: 2026-12-10.
+- After 2026-12-08 the combined workflow cannot rebuild without re-hosting its pinned inputs.
+
+### Tester image with the overlays built in (run 47591628147)
+
+- **Build.** At the owner's request the overlays were added to the system image. Commit `5bc8706`, [run 47591628147](https://github.com/DeathThoughts/deathui-v7-audit/actions/runs/47591628147), [nightly.link download](https://nightly.link/DeathThoughts/deathui-v7-audit/actions/runs/47591628147/DeathUI9-A556E-BYI4-wifi5g-test.zip). `system.img` SHA-256 `93fd5500…32f2`, 6,616,600,576 bytes of the 6,937,096,192-byte BYI4 capacity.
+- **Placement.** `/system/product` in system.img is a symlink to the separate product partition, so the overlays go in `/system/system_ext/overlay`. Owner, mode and the `vendor_overlay_file` label are copied from the stock `smartfaceservice_overlay.apk` there, matching plat_file_contexts.
+  - The donor `IdmapManager.calculateFulfilledPolicies` grants the `system` overlayable policy to system and system_ext packages.
+  - system_ext follows product in the overlay partition order, so the static band overlay wins over Samsung's product Wi-Fi overlays. Only `/prism` or carrier overlays come later.
+- **Fallback.** The wificond overlay is non-static, so it ships disabled. `wifi-overlay-test.sh fallback on` enables it with `cmd overlay enable`, which is persistent and reversible, and is followed by a reboot. No SELinux or init change is involved.
+- **Repacker.** `tools/repack-byi4-camera.py --system-ext-overlays` refuses existing paths and reads both files and their metadata back from the rebuilt EROFS image. The workflow also compares them with `cmp`. A synthetic EROFS test checked readback and the refusal. The `read inode failed` lines in the CI log are the expected result of the pre-existence check.
+- **jadx.** The expired jadx artifact was replaced by the pinned official release. Zip SHA-256 `1755e424…cbf3` and jar `31d8d8ad…6ecf` are verified.
+- **Payload.** system.img only. The vendor account patch, NFC APEX and Knox Guard changes remain excluded.
+- **Status.** Hardware functionality is unverified until testers report.

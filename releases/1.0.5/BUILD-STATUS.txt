@@ -1,0 +1,10 @@
+EXPERIMENTAL: SM-A556E / BYI4 only; no device boot validation.
+DeathUI 9 1.0.5 = the 1.0.4 system image (be014803...) with two files edited in place:
+ - /system/cameradata/camera-feature.xml (stock A55 2d08a053 -> 3b442ad4):
+   V7 UHD60 (4K60) rows for back and front; video HDR/HDR10 flags;
+   post-processing and Pro switches taken from two A55 camera mods
+   (mikhailfur/A55_cameratweaks, XDA PhillipVilla v2.1). CAMERA_SUPPORT_PICTURE_FORMAT stays false.
+ - /system/build.prop: ro.hdeath.rom.version=1.0.5
+Everything else is byte-identical to 1.0.4 (OTA diff: 4 changed blocks). Filesystem UUID kept.
+No changes to bootloader, vendor, ODM, boot chain or slots. SELinux untouched.
+Camera features are untested on hardware.

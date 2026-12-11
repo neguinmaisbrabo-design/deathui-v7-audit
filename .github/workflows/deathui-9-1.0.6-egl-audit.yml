@@ -1,0 +1,143 @@
+name: DeathUI 9 legacy encoder surface audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.6-egl-audit.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and verify ARM64 disassembly tools before downloading ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils-aarch64-linux-gnu
+          command -v aarch64-linux-gnu-objdump
+          aarch64-linux-gnu-objdump --version
+          command -v readelf
+          command -v strings
+      - name: Retrieve pinned 1.0.4 reference system (same native files as 1.0.5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          curl -fL --retry 3 --retry-all-errors --max-time 60 -sS -o parts.sha256 "$base/SHA256SUMS"
+          python3 - "$archive" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path('parts.sha256').read_text().splitlines()
+          expected = {sys.argv[1]+'.part'+f'{i:02}' for i in range(1,5)}
+          found = {}
+          for line in lines:
+              m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+              if not m or m[2] in found:
+                  raise SystemExit('Invalid or duplicate checksum line: '+line)
+              found[m[2]] = m[1]
+          if set(found) != expected:
+              raise SystemExit('Unexpected release manifest entries: '+repr(set(found)))
+          print('All four release checksum entries validated before download.')
+          PY
+          test ! -e "$archive"
+          for i in 01 02 03 04; do
+            part="$archive.part$i"
+            verified=false
+            for attempt in 1 2 3; do
+              rm -f "$part"
+              if curl -fL --retry 2 --retry-all-errors --max-time 600 -sS -o "$part" "$base/$part" && sha256sum --ignore-missing -c parts.sha256; then
+                verified=true
+                break
+              fi
+              if [ -f "$part" ]; then sha256sum "$part"; stat -c '%s bytes' "$part"; fi
+            done
+            test "$verified" = true
+            cat "$part" >> "$archive"
+            rm "$part"
+          done
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c -
+          unzip -p "$archive" system.img > system.img
+          echo 'be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262  system.img' | sha256sum -c -
+          rm "$archive"
+      - name: Recover graphics and codec libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rom-root"
+          mkdir -p "$root" out
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "$RUNNER_TEMP/system.img" "$root"
+          trap 'sudo umount "$root"' EXIT
+          sudo python3 - "$root" <<'PY'
+          import pathlib, re, shutil, sys, hashlib
+          root=pathlib.Path(sys.argv[1])
+          out=pathlib.Path('out')
+          wanted=re.compile(r'lib(?:vulkan|gui|nativewindow|EGL|GLESv2|sfplugin_ccodec|stagefright(?:_foundation)?|codec2(?:_client|_hidl_client@1\.[012]|_aidl_client)?|graphicsenv|bufferqueue|ui|mediandk)\.so$')
+          required={'libvulkan.so','libgui.so','libnativewindow.so'}
+          found=set()
+          with (out/'inventory.tsv').open('w') as report:
+              print('path\tbytes\tsha256',file=report)
+              for p in sorted(root.rglob('*')):
+                  if p.is_symlink() or not p.is_file(): continue
+                  if not wanted.fullmatch(p.name) or 'lib64' not in p.parts: continue
+                  rel=p.relative_to(root)
+                  dest=out/'components'/rel
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(p,dest)
+                  with dest.open('rb') as f: h=hashlib.file_digest(f,'sha256').hexdigest()
+                  print(rel,dest.stat().st_size,h,sep='\t',file=report)
+                  found.add(p.name)
+          if not required<=found: raise SystemExit('Missing required libraries: '+str(required-found))
+          PY
+          sudo chown -R "$(id -u):$(id -g)" out
+          cat out/inventory.tsv
+      - name: Verify raw components independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          find components -type f -print0 | sort -z | xargs -0 sha256sum > RAW-SHA256SUMS
+          sha256sum -c RAW-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-legacy-encoder-raw-components
+          path: |
+            out/components/
+            out/inventory.tsv
+            out/RAW-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Locate exact present-mode failure and HIDL producer implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v aarch64-linux-gnu-objdump
+          mkdir -p out/analysis
+          while IFS= read -r -d '' f; do
+            name=$(echo "$f" | sed 's|/|_|g')
+            readelf -h -d -n -Ws "$f" > "out/analysis/$name.elf.txt"
+            strings -a -t x "$f" | grep -iE 'present.?mode|consumerusage|surface config|H2BGraphicBufferProducer|input.?surface|bufferqueue|native_window' > "out/analysis/$name.strings.txt" || true
+            case "$(basename "$f")" in
+              libvulkan.so|libgui.so|libnativewindow.so|libcodec2_hidl_client@1.*.so)
+                aarch64-linux-gnu-objdump -d --demangle "$f" > "out/analysis/$name.disassembly.txt"
+                ;;
+            esac
+          done < <(find out/components -type f -print0)
+          grep -iE 'native_window_set_present_mode|H2BGraphicBufferProducer.*(getConsumerUsage|setPresentMode)|Failed to get surface config' out/analysis/*.strings.txt || true
+          (cd out && find components analysis -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeathUI9-legacy-encoder-surface-audit
+          path: |
+            out/analysis/
+            out/inventory.tsv
+            out/SHA256SUMS
+          compression-level: 6
+          if-no-files-found: error
+          retention-days: 14
