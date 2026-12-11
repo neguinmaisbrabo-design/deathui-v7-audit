@@ -1,0 +1,142 @@
+name: DeathUI 9 1.0.6 A55 diagnostic nightly
+on:
+  push:
+    branches: [ccr-e5a8ae42-a2aq1u]
+    paths: [.github/workflows/deathui-9-1.0.6-a55-nightly.yml]
+permissions:
+  contents: write # Access the private draft that contains this run's encrypted transfer pointer.
+jobs:
+  nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      STAGING_RELEASE_ID: '477549375'
+      BASE_SHA: be01480349e5a2527776751dd85e5f43378f400df16044b7e41cd9aee4da9262
+      DELTA_SHA: d864117622e625380ae118a145d12c9746e938492b8d8bebcfa363fc1b174bbc
+      IMAGE_SHA: e3543a055020c5f3a2814a19dce7e59061d54251fdc7fe298f6563590c7c30f8
+    steps:
+      - name: Prepare a one-time transfer key
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/nightly-key"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/nightly-private.pem" 2> /dev/null
+          openssl pkey -in "$RUNNER_TEMP/nightly-private.pem" -pubout -out "$RUNNER_TEMP/nightly-key/public.pem"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: a55-nightly-transfer-public-key
+          path: ${{ runner.temp }}/nightly-key/public.pem
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retrieve and verify the encrypted build delta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          pointer=
+          for attempt in {1..90}; do
+            body=$(gh api "repos/$GITHUB_REPOSITORY/releases/$STAGING_RELEASE_ID" --jq 'select(.draft) | .body')
+            pointer=$(jq -c --arg run "$GITHUB_RUN_ID" 'select(.run_id == $run)' <<< "$body" 2>/dev/null || true)
+            if [ -n "$pointer" ]; then
+              break
+            fi
+            sleep 5
+          done
+          test -n "$pointer"
+          blob=$(jq -er '.blob_sha | select(test("^[0-9a-f]{40}$"))' <<< "$pointer")
+          envelope_sha=$(jq -er '.envelope_sha256 | select(test("^[0-9a-f]{64}$"))' <<< "$pointer")
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/$blob" --jq 'select(.encoding == "base64") | .content' |
+            base64 -d > nightly-envelope.zip
+          printf '%s  nightly-envelope.zip\n' "$envelope_sha" | sha256sum -c
+          unzip -p nightly-envelope.zip encrypted-key.bin > encrypted-key.bin
+          unzip -p nightly-envelope.zip encrypted-delta.bin > encrypted-delta.bin
+          openssl pkeyutl -decrypt -inkey nightly-private.pem -in encrypted-key.bin -out nightly-session-key \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:nightly-session-key \
+            -in encrypted-delta.bin -out nightly-delta.zip
+          printf '%s  nightly-delta.zip\n' "$DELTA_SHA" | sha256sum -c
+      - name: Retrieve the exact 1.0.4 system base
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/ndk /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          work="$RUNNER_TEMP/nightly-build"
+          mkdir -p "$work/out"
+          cd "$work"
+          base=https://github.com/DeathThoughts/deathui-v7-audit/releases/download/deathui9-1.0.4-experimental-a556e
+          archive=DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip
+          cat > parts.sha256 <<'EOF'
+          71475e0e767e7c4e953123344fb300a5aabf70d87025f4148ae58754d3ef82e9  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part01
+          92589326e3605ef5681ca07404e7fc6dfaaefebb4d8463d897992491b3e278d6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part02
+          28cabf6c281797c007eb848939d79b6b4a4341a3745408e58faf202d1a9e6510  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part03
+          49494b04de7ca468744ac90b9202d9331563f2985893d65466de546011ae8de6  DeathUI9-A556E-BYI4-integrated-1.0.4-EXPERIMENTAL.zip.part04
+          EOF
+          curl -fLsS --max-time 60 --retry 3 https://api.github.com/repos/DeathThoughts/deathui-v7-audit/releases/tags/deathui9-1.0.4-experimental-a556e -o release.json
+          while read -r digest part; do
+            jq -e --arg part "$part" --arg digest "sha256:$digest" \
+              '[.assets[] | select(.name == $part) | .digest] == [$digest]' release.json >/dev/null
+          done < parts.sha256
+          while read -r digest part; do
+            curl -fLsS --max-time 900 --retry 3 --retry-all-errors "$base/$part" -o "$part"
+            printf '%s  %s\n' "$digest" "$part" | sha256sum -c
+            cat "$part" >> "$archive"
+            unlink "$part"
+          done < parts.sha256
+          echo "6f8a76fbb69f88a7a4677e623137a0de11e60aba6dd897bc7450d50e3505754c  $archive" | sha256sum -c
+          unzip -p "$archive" system.img > out/system.img
+          unlink "$archive"
+          printf '%s  out/system.img\n' "$BASE_SHA" | sha256sum -c
+      - name: Reconstruct and check the diagnostic image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nightly-build"
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+          out = pathlib.Path('out')
+          image = out / 'system.img'
+          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP']) / 'nightly-delta.zip') as delta:
+              assert delta.testzip() is None
+              patch = json.loads(delta.read('patch.json'))
+              manifest = json.loads(delta.read('manifest.json'))
+              assert patch['base_sha256'] == manifest['base_sha256'] == os.environ['BASE_SHA']
+              assert patch['image_sha256'] == manifest['image_sha256'] == os.environ['IMAGE_SHA']
+              assert patch['image_bytes'] == manifest['image_bytes'] == 6406234112
+              assert patch['base_bytes'] == image.stat().st_size == 6403158016
+              block_size = patch['block_bytes']
+              blocks = patch['blocks']
+              assert block_size == 4096 and blocks == sorted(set(blocks))
+              assert all(isinstance(block, int) and 0 <= block < patch['base_bytes'] // block_size for block in blocks)
+              expected = {f'blocks/{block}.bin' for block in blocks}
+              expected.update(('append.bin', 'patch.json', 'manifest.json', 'LEIA-ME.txt'))
+              assert sorted(delta.namelist()) == sorted(expected)
+              append = delta.read('append.bin')
+              assert len(append) == patch['image_bytes'] - patch['base_bytes']
+              with image.open('r+b') as system:
+                  for block in blocks:
+                      replacement = delta.read(f'blocks/{block}.bin')
+                      assert len(replacement) == block_size
+                      system.seek(block * block_size)
+                      system.write(replacement)
+                  system.seek(patch['base_bytes'])
+                  system.write(append)
+              for name in ('manifest.json', 'LEIA-ME.txt'):
+                  (out / name).write_bytes(delta.read(name))
+          PY
+          printf '%s  system.img\n' "$IMAGE_SHA" > out/SHA256SUMS
+          (cd out && sha256sum -c SHA256SUMS)
+          curl -fLsS --max-time 60 --retry 3 https://deb.debian.org/debian/pool/main/e/erofs-utils/erofs-utils_1.8.6-1_amd64.deb -o erofs.deb
+          echo '81042b8c0c3eb63699aa7d0763dceedc675a747d9f5cfebf914b4160233f411e  erofs.deb' | sha256sum -c
+          dpkg-deb -x erofs.deb erofs
+          erofs/usr/bin/fsck.erofs out/system.img
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DeathUI9-A556E-BYI4-1.0.6-nightly
+          path: ${{ runner.temp }}/nightly-build/out/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 14
